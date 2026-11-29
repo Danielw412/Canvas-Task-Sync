@@ -135,6 +135,19 @@ def _loads(value: str | None, fallback: Any) -> Any:
         return fallback
 
 
+# Runs that are still writing progress. Deleting one under its worker fails the worker's
+# next event on a foreign key, so history clearing and pruning leave these alone.
+ACTIVE_RUN_STATUSES = frozenset({RunStatus.QUEUED, RunStatus.RUNNING, RunStatus.APPLYING})
+
+
+class ActiveRunError(RuntimeError):
+    """History cannot be cleared while a run is queued, running or applying."""
+
+
+def _active_status_values() -> tuple[str, ...]:
+    return tuple(sorted(status.value for status in ACTIVE_RUN_STATUSES))
+
+
 class ControlStore:
     def __init__(self, path: Path) -> None:
         self.path = path
@@ -788,19 +801,54 @@ class ControlStore:
             self.connection.commit()
 
     def clear_history(self) -> None:
+        """Delete all run history, unless a run is active.
+
+        The check and the deletes share one write transaction, so a run that another
+        process or tab queues in between waits on the lock instead of being deleted.
+
+        Raises ActiveRunError if a run is queued, running or applying.
+        """
+        active = _active_status_values()
+        placeholders = ", ".join("?" for _ in active)
         with self._lock:
-            self.connection.execute("DELETE FROM run_events")
-            self.connection.execute("DELETE FROM schedule_occurrences")
-            self.connection.execute("DELETE FROM runs")
+            if self.connection.in_transaction:
+                self.connection.commit()
+            self.connection.execute("BEGIN IMMEDIATE")
+            try:
+                row = self.connection.execute(
+                    f"SELECT 1 FROM runs WHERE status IN ({placeholders}) LIMIT 1", active
+                ).fetchone()
+                if row is not None:
+                    raise ActiveRunError("A run is in progress.")
+                self.connection.execute("DELETE FROM run_events")
+                self.connection.execute("DELETE FROM schedule_occurrences")
+                self.connection.execute("DELETE FROM runs")
+            except BaseException:
+                self.connection.rollback()
+                raise
             self.connection.commit()
 
     def prune_history(self, *, retention_days: int | None = None) -> int:
+        """Delete history older than the retention window, never touching an active run."""
         days = retention_days or int(self.get_setting("history_retention_days", 90))
         cutoff = _iso(utc_now() - timedelta(days=days))
+        active = _active_status_values()
+        placeholders = ", ".join("?" for _ in active)
         with self._lock:
-            cursor = self.connection.execute("DELETE FROM runs WHERE created_at < ?", (cutoff,))
+            cursor = self.connection.execute(
+                f"DELETE FROM runs WHERE created_at < ? AND status NOT IN ({placeholders})",
+                (cutoff, *active),
+            )
             self.connection.execute(
-                "DELETE FROM schedule_occurrences WHERE created_at < ?", (cutoff,)
+                f"""
+                DELETE FROM schedule_occurrences
+                WHERE created_at < ?
+                  AND (
+                    run_id IS NULL
+                    OR run_id NOT IN (SELECT id FROM runs WHERE status IN ({placeholders}))
+                  )
+                """,
+                (cutoff, *active),
             )
             self.connection.commit()
             return cursor.rowcount

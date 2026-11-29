@@ -215,14 +215,35 @@ def gemini_health_check(
     )
 
 
-def _canvas_base_url(settings: ProjectSettings) -> str | None:
-    """The Canvas origin sync sends the token to: a Canvas course's own, else .env's."""
+def _canvas_base_url(settings: ProjectSettings) -> tuple[str | None, str]:
+    """The Canvas origin sync sends the token to, and where that address was set.
+
+    Enabled Canvas courses come first, then .env's CANVAS_BASE_URL, which is what enabled
+    courses without their own address use. A disabled course is only a last resort: an old
+    course pointing at another Canvas site must never receive the token while an enabled
+    course relies on .env.
+    """
     # shortcut: tests the first enabled course's address only; upgrade if courses use
     # different Canvas sites.
-    for course in sorted(settings.courses.values(), key=lambda item: not item.enabled):
-        if course.canvas_course_id and course.canvas_base_url:
-            return course.canvas_base_url
-    return (os.getenv("CANVAS_BASE_URL") or "").strip().rstrip("/") or None
+    canvas_courses = [
+        (course_id, course)
+        for course_id, course in settings.courses.items()
+        if course.canvas_course_id
+    ]
+    for course_id, course in canvas_courses:
+        if course.enabled and course.canvas_base_url:
+            return course.canvas_base_url.strip().rstrip("/"), _course_label(course_id)
+    from_env = (os.getenv("CANVAS_BASE_URL") or "").strip().rstrip("/")
+    if from_env:
+        return from_env, "CANVAS_BASE_URL"
+    for course_id, course in canvas_courses:
+        if not course.enabled and course.canvas_base_url:
+            return course.canvas_base_url.strip().rstrip("/"), _course_label(course_id)
+    return None, "CANVAS_BASE_URL"
+
+
+def _course_label(course_id: str) -> str:
+    return f"canvas_base_url for course '{course_id}'"
 
 
 def canvas_token_health_check(settings: ProjectSettings) -> HealthCheck:
@@ -242,7 +263,7 @@ def canvas_token_health_check(settings: ProjectSettings) -> HealthCheck:
     token = canvas_token_from_env()
     if not token:
         return result(HealthState.MISSING, "No Canvas API token is saved.")
-    base_url = _canvas_base_url(settings)
+    base_url, base_url_source = _canvas_base_url(settings)
     if not base_url:
         return result(HealthState.MISSING, "Set CANVAS_BASE_URL or a course's Canvas URL first.")
     try:
@@ -264,8 +285,8 @@ def canvas_token_health_check(settings: ProjectSettings) -> HealthCheck:
     if 300 <= response.status_code < 400:
         return result(
             HealthState.ERROR,
-            "Canvas redirected the request. Check CANVAS_BASE_URL: use https and the exact "
-            "Canvas address.",
+            f"Canvas redirected the request. Check {base_url_source}: use https and the "
+            "exact Canvas address.",
         )
     return result(HealthState.ERROR, f"Canvas answered HTTP {response.status_code}.")
 

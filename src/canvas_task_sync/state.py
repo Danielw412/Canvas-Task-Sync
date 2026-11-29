@@ -1,9 +1,14 @@
 from __future__ import annotations
 
+import logging
+import os
 import sqlite3
+import tempfile
 from pathlib import Path
 
 from canvas_task_sync.models import ExtractionMode, ExtractionOutcome, StateRecord
+
+logger = logging.getLogger(__name__)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS task_mappings (
@@ -141,14 +146,40 @@ class StateStore:
         This file is the only record of which Google Task belongs to which agenda item; lose it
         and items whose due date moved are created again. The copy is written aside and swapped
         in, so a failed copy never destroys the previous one.
+
+        The web app, the sync worker and the CLI are separate processes that share this
+        database but not a lock, so each copy is written to its own temporary file. Two
+        backups at once then race only on the final rename, which is atomic.
         """
-        temporary = Path(f"{self.path}.bak.tmp")
-        target = sqlite3.connect(temporary)
+        descriptor, name = tempfile.mkstemp(
+            prefix=f"{self.path.name}.bak.", suffix=".tmp", dir=self.path.parent
+        )
+        os.close(descriptor)
+        temporary = Path(name)
         try:
-            self.connection.backup(target)
-        finally:
-            target.close()
-        temporary.replace(f"{self.path}.bak")
+            target = sqlite3.connect(temporary)
+            try:
+                self.connection.backup(target)
+            finally:
+                target.close()
+            temporary.replace(self.path.with_name(f"{self.path.name}.bak"))
+        except BaseException:
+            temporary.unlink(missing_ok=True)
+            raise
+
+    def try_backup(self) -> str | None:
+        """Back up without raising, for callers whose real work has already committed.
+
+        Returns a short description of the failure, or None when the copy was written. A
+        failed copy leaves the previous one in place, so it is worth reporting but not worth
+        failing a sync or a task save that Google and the database already hold.
+        """
+        try:
+            self.backup()
+        except (OSError, sqlite3.Error) as error:
+            logger.warning("Could not back up %s: %s", self.path, error)
+            return f"{type(error).__name__}: {error}"
+        return None
 
     def __enter__(self) -> StateStore:
         return self

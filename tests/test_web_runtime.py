@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 from datetime import UTC, date, datetime, time
 from pathlib import Path
@@ -565,6 +566,70 @@ def test_clearing_history_is_refused_while_a_run_is_active(tmp_path):
         assert client.get(f"/api/v1/runs/{run_id}").status_code == 404
 
 
+def test_clearing_history_waits_for_a_run_queued_mid_clear_and_keeps_it(tmp_path):
+    import sqlite3
+    import time as clock
+
+    from canvas_task_sync.control_store import ActiveRunError
+
+    path = tmp_path / "control.sqlite3"
+    store = ControlStore(path)
+    finished = store.create_run(
+        course_id="spanish", trigger=RunTrigger.MANUAL, requested_mode=RunMode.PREVIEW
+    )
+    store.update_run(finished, status=RunStatus.SUCCEEDED)
+
+    # Another process (the scheduler, or an apply from another tab) holds the write lock
+    # while it queues a run, just as the clear begins.
+    other = sqlite3.connect(path, isolation_level=None)
+    other.execute("BEGIN IMMEDIATE")
+    other.execute(
+        "INSERT INTO runs(operation_id, course_id, trigger, requested_mode, status, stage,"
+        " created_at) SELECT 'queued-elsewhere', course_id, trigger, requested_mode,"
+        " 'queued', stage, created_at FROM runs WHERE id = ?",
+        (finished,),
+    )
+    outcome: list[object] = []
+
+    def clear() -> None:
+        try:
+            store.clear_history()
+            outcome.append("cleared")
+        except ActiveRunError as error:
+            outcome.append(error)
+
+    worker = threading.Thread(target=clear)
+    worker.start()
+    clock.sleep(0.3)
+    other.execute("COMMIT")
+    other.close()
+    worker.join(timeout=10)
+
+    assert len(outcome) == 1 and isinstance(outcome[0], ActiveRunError)
+    statuses = {run.status for run in store.list_runs(limit=10)}
+    assert statuses == {RunStatus.SUCCEEDED, RunStatus.QUEUED}
+    store.close()
+
+
+def test_pruning_history_never_deletes_an_active_run(tmp_path):
+    store = ControlStore(tmp_path / "control.sqlite3")
+    old = datetime(2020, 1, 1, tzinfo=UTC).isoformat()
+    ids = {}
+    for status in (RunStatus.APPLYING, RunStatus.QUEUED, RunStatus.SUCCEEDED):
+        run_id = store.create_run(
+            course_id="spanish", trigger=RunTrigger.MANUAL, requested_mode=RunMode.PREVIEW
+        )
+        store.update_run(run_id, status=status)
+        store.connection.execute("UPDATE runs SET created_at = ? WHERE id = ?", (old, run_id))
+        ids[status] = run_id
+    store.connection.commit()
+
+    assert store.prune_history(retention_days=1) == 1
+    remaining = {run.id for run in store.list_runs(limit=10)}
+    assert remaining == {ids[RunStatus.APPLYING], ids[RunStatus.QUEUED]}
+    store.close()
+
+
 @pytest.mark.parametrize(
     ("dev_mode", "status", "cors_origin"),
     [("", 403, None), ("1", 204, "http://127.0.0.1:5173")],
@@ -851,6 +916,69 @@ def test_a_canvas_redirect_tells_you_to_check_the_address(tmp_path, monkeypatch)
     assert "CANVAS_BASE_URL" in check.summary
 
 
+def test_the_canvas_token_check_never_prefers_a_disabled_courses_address(tmp_path, monkeypatch):
+    import requests
+
+    from canvas_task_sync.configuration import load_settings
+    from canvas_task_sync.health import canvas_token_health_check
+
+    monkeypatch.setenv("CANVAS_TOKEN", "1234~secret-token")
+    urls: list[str] = []
+
+    class Answer:
+        status_code = 200
+
+    def fake_get(url, **kwargs):
+        urls.append(url)
+        return Answer()
+
+    monkeypatch.setattr(requests, "get", fake_get)
+    settings = load_settings(_write_project(tmp_path))
+    spanish = settings.courses["spanish"]
+    # The enabled course relies on .env; an old, disabled one points at another Canvas site.
+    settings.courses["spanish"] = spanish.model_copy(update={"canvas_course_id": "12345"})
+    settings.courses["old"] = spanish.model_copy(
+        update={
+            "enabled": False,
+            "canvas_course_id": "999",
+            "canvas_base_url": "https://old-district.example",
+        }
+    )
+
+    monkeypatch.setenv("CANVAS_BASE_URL", "https://env.example")
+    canvas_token_health_check(settings)
+    assert urls == ["https://env.example/api/v1/users/self"]
+
+    # With nothing else set, the disabled course's address is the only one left.
+    monkeypatch.setenv("CANVAS_BASE_URL", "")
+    canvas_token_health_check(settings)
+    assert urls[-1] == "https://old-district.example/api/v1/users/self"
+
+
+def test_a_canvas_redirect_names_the_course_address_it_came_from(tmp_path, monkeypatch):
+    import requests
+
+    from canvas_task_sync.configuration import load_settings
+    from canvas_task_sync.health import canvas_token_health_check
+
+    monkeypatch.setenv("CANVAS_BASE_URL", "")
+    monkeypatch.setenv("CANVAS_TOKEN", "1234~secret-token")
+
+    class Answer:
+        status_code = 302
+
+    monkeypatch.setattr(requests, "get", lambda url, **kwargs: Answer())
+    settings = load_settings(_write_project(tmp_path))
+    settings.courses["spanish"] = settings.courses["spanish"].model_copy(
+        update={"canvas_course_id": "12345", "canvas_base_url": "http://course.example"}
+    )
+    check = canvas_token_health_check(settings)
+
+    assert check.state == HealthState.ERROR
+    assert "canvas_base_url for course 'spanish'" in check.summary
+    assert "CANVAS_BASE_URL" not in check.summary
+
+
 def test_the_canvas_token_is_read_from_the_first_name_that_is_set(monkeypatch):
     from canvas_task_sync.configuration import canvas_token_from_env
 
@@ -883,6 +1011,37 @@ def test_saving_a_secret_keeps_env_comments_and_stays_owner_only(tmp_path, monke
     assert dotenv_values(env) == {"CANVAS_TOKEN": "1234~another-token-value"}
     if os.name != "nt":  # Windows has no owner-only mode bits
         assert env.stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Windows has no owner-only mode bits")
+def test_saving_a_secret_closes_a_world_readable_env_and_its_backup(tmp_path, monkeypatch):
+    from dotenv import dotenv_values
+
+    monkeypatch.setenv("CANVAS_TOKEN", "restored-after-the-test")
+    monkeypatch.setenv("GEMINI_API_KEY", "restored-after-the-test")
+    service = ConfigurationService(_write_project(tmp_path))
+    env = tmp_path / ".env"
+    backup = tmp_path / ".env.bak"
+    env.write_text("CANVAS_TOKEN=old\n")
+    env.chmod(0o644)
+    backup.write_text("stale\n")
+    backup.chmod(0o644)
+
+    service.save_canvas_token("1234~new-token-value")
+    assert dotenv_values(env)["CANVAS_TOKEN"] == "1234~new-token-value"
+    assert env.stat().st_mode & 0o777 == 0o600
+    assert backup.read_text() == "CANVAS_TOKEN=old\n"
+    assert backup.stat().st_mode & 0o777 == 0o600
+
+    # A fresh backup is owner-only from the moment it exists, whatever the umask.
+    backup.unlink()
+    previous = os.umask(0o022)
+    try:
+        service.save_gemini_key("AIza-new-key")
+    finally:
+        os.umask(previous)
+    assert env.stat().st_mode & 0o777 == 0o600
+    assert backup.stat().st_mode & 0o777 == 0o600
 
 
 def test_course_flags_written_the_old_yaml_way_still_load(tmp_path):

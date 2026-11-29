@@ -610,6 +610,43 @@ def test_apply_leaves_a_backup_of_the_identity_records(
         assert backup.all_records() == records
 
 
+def test_apply_reports_a_failed_backup_without_failing_the_finished_sync(
+    tmp_path,
+    monkeypatch,
+    spanish_course,
+    spanish_capture,
+    spanish_candidates,
+):
+    service, _source, _tasks, _backend = _service(
+        tmp_path,
+        spanish_course,
+        spanish_capture,
+        spanish_candidates,
+    )
+    prepared = service.prepare(
+        course_id="spanish",
+        include_past=True,
+        rebase_week=None,
+        extraction_mode=ExtractionMode.TEXT,
+    )
+
+    def full_disk(_self):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(StateStore, "backup", full_disk)
+    sink = RecordingSink()
+    result = service.apply(prepared, progress=sink)
+
+    assert sum(result.applied_counts.values()) > 0
+    path = service.settings.resolved_state_path
+    with StateStore(path, writable=False) as state:
+        assert state.all_records()
+    warnings = [event for event in sink.events if event[1] == "state_backup_failed"]
+    assert len(warnings) == 1
+    assert "No space left" in str(warnings[0][3]["error"])
+    assert sink.events[-1][1] == "stage_completed"
+
+
 def test_partial_failure_keeps_completed_identity_mapping(
     tmp_path,
     spanish_course,

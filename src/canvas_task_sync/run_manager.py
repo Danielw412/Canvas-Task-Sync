@@ -19,7 +19,7 @@ from typing import Any
 from zoneinfo import ZoneInfo
 
 from canvas_task_sync.configuration import ProjectSettings
-from canvas_task_sync.control_store import ControlStore, utc_now
+from canvas_task_sync.control_store import ACTIVE_RUN_STATUSES, ControlStore, utc_now
 from canvas_task_sync.memory import release_memory
 from canvas_task_sync.redaction import safe_exception_summary
 from canvas_task_sync.web_models import (
@@ -33,11 +33,7 @@ from canvas_task_sync.web_models import (
 )
 from canvas_task_sync.week import selected_week_start
 
-ACTIVE_STATUSES = {
-    RunStatus.QUEUED,
-    RunStatus.RUNNING,
-    RunStatus.APPLYING,
-}
+ACTIVE_STATUSES = set(ACTIVE_RUN_STATUSES)
 TERMINAL_STATUSES = {
     RunStatus.SUCCEEDED,
     RunStatus.REVIEW_NEEDED,

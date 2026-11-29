@@ -95,6 +95,7 @@ class ManualTaskService:
         # Saved before the checks below, so a failure once the task exists cannot orphan it.
         with StateStore(self.settings.resolved_state_path, writable=True) as state:
             state.upsert_record(record)
+            state.try_backup()
         client.verify_due(tasklist_id, remote.id, payload.due_date)
         if payload.completed:
             client.set_task_completed(tasklist_id, remote.id, completed=True)
@@ -143,6 +144,7 @@ class ManualTaskService:
         # Saved before the checks below, so the dashboard matches what Google already holds.
         with StateStore(self.settings.resolved_state_path, writable=True) as state:
             state.upsert_record(updated)
+            state.try_backup()
         client.verify_due(record.tasklist_id, record.google_task_id, payload.due_date)
         if (existing.status == "completed") != payload.completed:
             client.set_task_completed(

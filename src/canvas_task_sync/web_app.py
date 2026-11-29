@@ -44,7 +44,7 @@ from canvas_task_sync.configuration_service import (
     MAX_CREDENTIAL_FILE_BYTES,
     ConfigurationService,
 )
-from canvas_task_sync.control_store import ControlStore
+from canvas_task_sync.control_store import ActiveRunError, ControlStore
 from canvas_task_sync.google_oauth import (
     GoogleAuthorizationError,
     GoogleAuthorizationManager,
@@ -1179,15 +1179,16 @@ def create_web_app(
     def clear_history(request: Request) -> Response:
         runtime = _runtime(request)
         # A run still writing its progress would fail on the rows deleted under it and stop
-        # halfway. shortcut: a run that starts between this check and the delete is still
-        # lost; use one guarded DELETE if more than one person ever uses this.
-        if runtime.store.list_runs(limit=1, statuses=ACTIVE_STATUSES):
+        # halfway. The store checks and deletes in one transaction, so a run queued from
+        # another tab or by the scheduler cannot slip in between.
+        try:
+            runtime.store.clear_history()
+        except ActiveRunError as error:
             raise _http_error(
                 409,
                 "run_active",
                 "A run is in progress. Wait for it to finish before clearing history.",
-            )
-        runtime.store.clear_history()
+            ) from error
         return Response(status_code=204)
 
     @api.get("/diagnostics", response_model=DiagnosticsResponse)

@@ -974,7 +974,19 @@ class SyncService:
                         agent_key=verification.agent_key,
                         verification_json=verification.model_dump_json(exclude={"cached"}),
                     )
-                state.backup()
+                # Everything above has committed. A failed copy keeps the previous backup
+                # and must not turn a finished sync into a failed one, so it is reported
+                # as a warning instead of raised.
+                backup_error = state.try_backup()
+            if backup_error is not None:
+                sink.emit(
+                    RunStage.PERSIST_STATE,
+                    "state_backup_failed",
+                    "The sync finished, but the state backup could not be refreshed; "
+                    "the previous backup was kept.",
+                    level=EventLevel.WARNING,
+                    metadata={"state_path": str(state_path), "error": backup_error},
+                )
             sink.emit(
                 RunStage.PERSIST_STATE,
                 "stage_completed",
