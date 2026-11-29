@@ -58,7 +58,11 @@ from canvas_task_sync.health import (
     gemini_health_check,
     run_health_checks,
 )
-from canvas_task_sync.manual_tasks import ManualTaskError, ManualTaskService
+from canvas_task_sync.manual_tasks import (
+    ManualTaskError,
+    ManualTaskIncompleteError,
+    ManualTaskService,
+)
 from canvas_task_sync.memory import release_memory
 from canvas_task_sync.models import AcquisitionStrategy
 from canvas_task_sync.redaction import safe_exception_summary, sanitize
@@ -363,6 +367,7 @@ def create_web_app(
                 message=str(detail.get("message", "Request failed.")),
                 retryable=bool(detail.get("retryable", False)),
                 run_id=detail.get("run_id"),
+                logical_id=detail.get("logical_id"),
             )
         return _error_response(
             status_code=error.status_code,
@@ -458,6 +463,16 @@ def create_web_app(
             logical_id = runtime.manual_tasks.create(payload)
         except ManualTaskError as error:
             raise _http_error(422, "manual_task_invalid", str(error)) from None
+        except ManualTaskIncompleteError as error:
+            # The task exists and is tracked: the client gets its id to edit it with PUT,
+            # and is told not to retry the create, which would duplicate it in Google.
+            raise _http_error(
+                502,
+                "google_tasks_write_incomplete",
+                f"The task was created and is tracked, but Google Tasks failed afterwards: "
+                f"{error}. Edit it instead of creating it again.",
+                logical_id=error.logical_id,
+            ) from None
         except GoogleTasksError as error:
             raise _http_error(502, "google_tasks_write_failed", str(error)) from None
         task = runtime.tracked_tasks.get(logical_id)
@@ -1375,15 +1390,19 @@ def _http_error(
     *,
     retryable: bool = False,
     run_id: int | None = None,
+    logical_id: str | None = None,
 ) -> HTTPException:
+    detail: dict[str, Any] = {
+        "code": code,
+        "message": message,
+        "retryable": retryable,
+        "run_id": run_id,
+    }
+    if logical_id is not None:
+        detail["logical_id"] = logical_id
     return HTTPException(
         status_code=status_code,
-        detail={
-            "code": code,
-            "message": message,
-            "retryable": retryable,
-            "run_id": run_id,
-        },
+        detail=detail,
     )
 
 
@@ -1424,6 +1443,7 @@ def _error_response(
     retryable: bool = False,
     field_errors: dict[str, list[str]] | None = None,
     run_id: int | None = None,
+    logical_id: str | None = None,
 ) -> JSONResponse:
     detail = ApiErrorDetail(
         code=code,
@@ -1431,6 +1451,7 @@ def _error_response(
         retryable=retryable,
         field_errors=field_errors,
         run_id=run_id,
+        logical_id=logical_id,
     )
     return JSONResponse(status_code=status_code, content={"error": detail.model_dump(mode="json")})
 

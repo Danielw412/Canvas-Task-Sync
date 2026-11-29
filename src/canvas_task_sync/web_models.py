@@ -385,6 +385,9 @@ class ApiErrorDetail(BaseModel):
     retryable: bool = False
     field_errors: dict[str, list[str]] | None = None
     run_id: int | None = None
+    # Set when a write partly happened, naming the task that exists so a client edits it
+    # rather than repeating the write.
+    logical_id: str | None = None
 
 
 class ApiError(BaseModel):

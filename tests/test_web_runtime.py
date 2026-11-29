@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import os
 import threading
-from datetime import UTC, date, datetime, time
+from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -1053,6 +1053,18 @@ def test_course_flags_written_the_old_yaml_way_still_load(tmp_path):
     assert load_settings(config).course("spanish").enabled is False
 
 
+def test_a_value_that_looks_like_scientific_notation_stays_text(tmp_path):
+    from canvas_task_sync.configuration import load_settings
+
+    config = _write_project(tmp_path)
+    text = config.read_text().replace("prefix: SPANISH", "prefix: 12E3")
+    config.write_text(text.replace("page_id: slide-1", "page_id: 1e5"))
+
+    course = load_settings(config).course("spanish")
+    assert course.prefix == "12E3"
+    assert course.source.page_id == "1e5"
+
+
 def test_run_event_stream_replays_after_last_event_id(tmp_path):
     app = create_web_app(_write_project(tmp_path))
     with TestClient(app) as client:
@@ -1291,3 +1303,164 @@ def test_agent_sign_in_test_asks_the_agent_without_starting_a_turn(tmp_path, mon
     assert response.json()["check"]["state"] == "healthy"
     assert response.json()["check"]["summary"] == "Signed in · Claude Max"
     assert asked == ["claude"]
+
+
+def _daily_schedule(store: ControlStore, *, course_id: str, next_run_at: datetime):
+    return store.create_schedule(
+        ScheduleCreate(
+            name=course_id,
+            course_id=course_id,
+            weekdays=list(range(7)),
+            local_time=time(12, 0),
+            timezone="UTC",
+            mode=ScheduleMode.PREVIEW,
+            enabled=True,
+        ),
+        next_run_at=next_run_at,
+    )
+
+
+def test_a_schedule_deleted_mid_tick_is_skipped_and_the_others_still_run(tmp_path):
+    store = ControlStore(tmp_path / "control.sqlite3")
+    try:
+        due = datetime(2026, 8, 8, 12, 0, tzinfo=UTC)
+        doomed = _daily_schedule(store, course_id="physics", next_run_at=due)
+        kept = _daily_schedule(store, course_id="spanish", next_run_at=due)
+
+        class DeletesFirst(_LocalRunQueue):
+            def create_preview(self, request, **kwargs):
+                # The person deletes the schedule while its run is being created.
+                if request.course_id == "physics":
+                    store.delete_schedule(doomed.id)
+                return super().create_preview(request, **kwargs)
+
+        queue = DeletesFirst(store)
+        cancelled: list[int] = []
+        queue.cancel = cancelled.append  # type: ignore[attr-defined]
+        manager = ScheduleManager(store, queue)  # type: ignore[arg-type]
+        manager.tick(datetime(2026, 8, 8, 12, 0, 30, tzinfo=UTC))
+
+        occurrences = store.list_schedule_occurrences()
+        assert [item.schedule_id for item in occurrences] == [kept.id]
+        assert store.get_schedule(doomed.id) is None
+        # The run made for the deleted schedule is cancelled, the other one is kept.
+        assert cancelled == [queue.created[0]]
+        assert len(queue.created) == 2
+    finally:
+        store.close()
+
+
+def test_a_schedule_disabled_or_moved_mid_tick_keeps_the_persons_change(tmp_path):
+    store = ControlStore(tmp_path / "control.sqlite3")
+    try:
+        due = datetime(2026, 8, 8, 12, 0, tzinfo=UTC)
+        moved_to = datetime(2026, 8, 20, 12, 0, tzinfo=UTC)
+        schedule = _daily_schedule(store, course_id="spanish", next_run_at=due)
+        stale = store.due_schedules(datetime(2026, 8, 11, 12, 0, 30, tzinfo=UTC))
+        # The person moves the schedule after the tick read it.
+        store.advance_schedule(schedule.id, next_run_at=moved_to, last_run_at=None, last_result="")
+
+        class StaleStore:
+            def __getattr__(self, name):
+                return getattr(store, name)
+
+            def due_schedules(self, _now):
+                return stale
+
+        queue = _LocalRunQueue(store)
+        manager = ScheduleManager(StaleStore(), queue)  # type: ignore[arg-type]
+        manager.tick(datetime(2026, 8, 11, 12, 0, 30, tzinfo=UTC))
+
+        assert queue.created == []
+        assert store.list_schedule_occurrences() == []
+        assert store.get_schedule(schedule.id).next_run_at == moved_to
+    finally:
+        store.close()
+
+
+def test_the_schedule_loop_keeps_running_after_a_tick_fails(tmp_path, monkeypatch):
+    import asyncio
+    import sqlite3
+
+    store = ControlStore(tmp_path / "control.sqlite3")
+    try:
+        manager = ScheduleManager(store, _LocalRunQueue(store))  # type: ignore[arg-type]
+        ticks: list[int] = []
+
+        def flaky_tick(_now):
+            ticks.append(1)
+            if len(ticks) == 1:
+                raise sqlite3.OperationalError("database is locked")
+            manager._stop.set()
+
+        manager.tick = flaky_tick  # type: ignore[method-assign]
+        original_wait_for = asyncio.wait_for
+
+        async def short_wait(awaitable, timeout):
+            return await original_wait_for(awaitable, timeout=0.01)
+
+        monkeypatch.setattr("canvas_task_sync.run_manager.asyncio.wait_for", short_wait)
+        asyncio.run(manager._loop())
+
+        assert len(ticks) == 2
+    finally:
+        store.close()
+
+
+def test_a_restart_marks_an_interrupted_scheduled_apply_as_failed_partial(tmp_path):
+    config = _write_project(tmp_path)
+    seed = ControlStore(tmp_path / ".canvas-task-sync" / "control.sqlite3")
+    # In the future, so the scheduler that starts with the app leaves it alone.
+    due = datetime.now(UTC).replace(microsecond=0) + timedelta(days=30)
+    schedule = _daily_schedule(seed, course_id="spanish", next_run_at=due)
+    run_id = seed.create_run(
+        course_id="spanish",
+        trigger=RunTrigger.SCHEDULE,
+        requested_mode=RunMode.AUTO_APPLY,
+        schedule_id=schedule.id,
+    )
+    seed.record_schedule_occurrence(
+        schedule_id=schedule.id, scheduled_for=due, status="queued", run_id=run_id
+    )
+    seed.update_run(run_id, status=RunStatus.APPLYING)
+    seed.close()
+
+    with TestClient(create_web_app(config)) as client:
+        assert client.get(f"/api/v1/runs/{run_id}").json()["status"] == "failed_partial"
+
+    store = ControlStore(tmp_path / ".canvas-task-sync" / "control.sqlite3")
+    try:
+        assert [item.status for item in store.list_schedule_occurrences()] == ["failed_partial"]
+        assert store.get_schedule(schedule.id).last_result == "failed_partial"
+    finally:
+        store.close()
+
+
+def test_a_restart_recovers_every_interrupted_run_and_a_second_start_fails_none(tmp_path):
+    import asyncio
+
+    from canvas_task_sync.run_manager import RunManager
+
+    app = create_web_app(_write_project(tmp_path))
+    with TestClient(app):
+        runtime = app.state.runtime
+        store = runtime.store
+        stranded = []
+        for _ in range(1205):
+            run_id = store.create_run(
+                course_id="spanish", trigger=RunTrigger.MANUAL, requested_mode=RunMode.PREVIEW
+            )
+            stranded.append(run_id)
+        store.connection.execute(
+            "UPDATE runs SET status = ? WHERE id >= ?", (RunStatus.QUEUED.value, stranded[0])
+        )
+        store.connection.commit()
+
+        manager: RunManager = runtime.runs
+        # Workers already run, so a second start must leave active runs alone.
+        asyncio.run(manager.start())
+        assert store.get_run(stranded[-1]).status == RunStatus.QUEUED
+
+        manager._fail_interrupted_runs()
+        assert store.list_runs(limit=5000, statuses=[RunStatus.QUEUED]) == []
+        assert store.get_run(stranded[0]).status == RunStatus.FAILED

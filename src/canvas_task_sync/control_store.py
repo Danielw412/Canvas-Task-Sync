@@ -654,6 +654,19 @@ class ControlStore:
             ).fetchall()
         return [self._schedule_from_row(row) for row in rows]
 
+    def schedule_still_due(self, schedule_id: int, scheduled_for: datetime) -> bool:
+        """Whether the schedule still exists, is enabled and still waits on this date.
+
+        The scheduler reads due schedules once per tick; someone can delete, disable or
+        move a schedule while that tick runs, and the tick must not act on the old copy.
+        """
+        with self._lock:
+            row = self.connection.execute(
+                "SELECT 1 FROM schedules WHERE id = ? AND enabled = 1 AND next_run_at = ?",
+                (schedule_id, _iso(scheduled_for)),
+            ).fetchone()
+        return row is not None
+
     def advance_schedule(
         self,
         schedule_id: int,
@@ -661,23 +674,32 @@ class ControlStore:
         next_run_at: datetime | None,
         last_run_at: datetime | None,
         last_result: str,
-    ) -> None:
+        expected_next_run_at: datetime | None = None,
+    ) -> bool:
+        """Move a schedule on; with ``expected_next_run_at``, only if nobody changed it.
+
+        Returns whether a row was updated, so a scheduler that lost a race with an edit
+        or a delete can stop instead of overwriting the user's change.
+        """
+        sql = """
+            UPDATE schedules
+               SET next_run_at = ?, last_run_at = ?, last_result = ?, updated_at = ?
+             WHERE id = ?
+        """
+        parameters: list[Any] = [
+            _iso(next_run_at),
+            _iso(last_run_at),
+            last_result,
+            _iso(utc_now()),
+            schedule_id,
+        ]
+        if expected_next_run_at is not None:
+            sql += " AND enabled = 1 AND next_run_at = ?"
+            parameters.append(_iso(expected_next_run_at))
         with self._lock:
-            self.connection.execute(
-                """
-                UPDATE schedules
-                   SET next_run_at = ?, last_run_at = ?, last_result = ?, updated_at = ?
-                 WHERE id = ?
-                """,
-                (
-                    _iso(next_run_at),
-                    _iso(last_run_at),
-                    last_result,
-                    _iso(utc_now()),
-                    schedule_id,
-                ),
-            )
+            cursor = self.connection.execute(sql, parameters)
             self.connection.commit()
+        return bool(cursor.rowcount)
 
     def record_schedule_occurrence(
         self,
@@ -687,14 +709,19 @@ class ControlStore:
         status: str,
         run_id: int | None = None,
         details: str = "",
-    ) -> ScheduleOccurrence:
+    ) -> ScheduleOccurrence | None:
+        """Record one occurrence; ``None`` when the schedule was deleted meanwhile."""
         created_at = utc_now()
         with self._lock:
+            # INSERT ... SELECT ... WHERE EXISTS skips a schedule deleted since the tick
+            # read it, where a plain INSERT would fail its foreign key.
             cursor = self.connection.execute(
                 """
                 INSERT OR IGNORE INTO schedule_occurrences(
                     schedule_id, scheduled_for, status, run_id, details, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?)
+                )
+                SELECT ?, ?, ?, ?, ?, ?
+                 WHERE EXISTS (SELECT 1 FROM schedules WHERE id = ?)
                 """,
                 (
                     schedule_id,
@@ -703,6 +730,7 @@ class ControlStore:
                     run_id,
                     details,
                     _iso(created_at),
+                    schedule_id,
                 ),
             )
             if cursor.rowcount:
@@ -715,6 +743,9 @@ class ControlStore:
                     """,
                     (schedule_id, _iso(scheduled_for)),
                 ).fetchone()
+                if row is None:
+                    self.connection.commit()
+                    return None
                 occurrence_id = int(row["id"])
             self.connection.commit()
         return ScheduleOccurrence(

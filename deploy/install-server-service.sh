@@ -19,8 +19,8 @@ UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 # The path is spliced into the unit with sed and read back by systemd, which splits on
 # spaces and treats % and \ specially, so such a path would give a broken unit.
 case "${REPO_ROOT}" in
-  *[[:space:]\&\|\\%]*)
-    echo "error: ${REPO_ROOT} contains a space, &, |, \\ or %, which the systemd unit cannot hold." >&2
+  *[[:space:]\&\|\\%\'\"\$]*)
+    echo "error: ${REPO_ROOT} contains a space, &, |, \\, %, ', \" or \$, which the systemd unit cannot hold." >&2
     echo "       Move the repository to a plainer path and run this again." >&2
     exit 1
     ;;

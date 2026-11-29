@@ -10,6 +10,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import logging
 import sys
 import threading
 import uuid
@@ -29,9 +30,12 @@ from canvas_task_sync.web_models import (
     RunStage,
     RunStatus,
     RunTrigger,
+    Schedule,
     ScheduleMode,
 )
 from canvas_task_sync.week import selected_week_start
+
+logger = logging.getLogger(__name__)
 
 ACTIVE_STATUSES = set(ACTIVE_RUN_STATUSES)
 TERMINAL_STATUSES = {
@@ -219,29 +223,37 @@ class RunManager:
     def _fail_interrupted_runs(self) -> None:
         """Close runs a restart left active: the queue is in memory, so none will finish."""
         message = "The backend restarted before this run finished. Start a new run."
-        for run in self.store.list_runs(limit=1000, statuses=ACTIVE_STATUSES):
-            # An apply may have written some tasks before the restart.
-            applying = run.status == RunStatus.APPLYING
-            self.store.update_run(
-                run.id,
-                status=RunStatus.FAILED_PARTIAL if applying else RunStatus.FAILED,
-                stage=RunStage.COMPLETE,
-                finished_at=utc_now(),
-                error_code="interrupted",
-                error_summary=message,
-            )
-            self.store.add_event(
-                run.id,
-                stage=RunStage.COMPLETE,
-                event_type="run_interrupted",
-                message=message,
-                level=EventLevel.ERROR,
-            )
-            self.store.finish_schedule_occurrence(run_id=run.id, status="failed", details=message)
+        # Each pass closes what it read, so the next pass sees the rest; no run is left
+        # active however many a crash stranded.
+        while runs := self.store.list_runs(limit=500, statuses=ACTIVE_STATUSES):
+            for run in runs:
+                # An apply may have written some tasks before the restart.
+                applying = run.status == RunStatus.APPLYING
+                status = RunStatus.FAILED_PARTIAL if applying else RunStatus.FAILED
+                self.store.update_run(
+                    run.id,
+                    status=status,
+                    stage=RunStage.COMPLETE,
+                    finished_at=utc_now(),
+                    error_code="interrupted",
+                    error_summary=message,
+                )
+                self.store.add_event(
+                    run.id,
+                    stage=RunStage.COMPLETE,
+                    event_type="run_interrupted",
+                    message=message,
+                    level=EventLevel.ERROR,
+                )
+                self.store.finish_schedule_occurrence(
+                    run_id=run.id, status=status.value, details=message
+                )
 
     async def start(self) -> None:
-        self._fail_interrupted_runs()
         if not self._worker_tasks:
+            # Only on the first start: a second call while workers run must not fail
+            # the runs those workers are busy with.
+            self._fail_interrupted_runs()
             self._worker_tasks = [
                 asyncio.create_task(self._worker(), name=f"canvas-sync-worker-{index + 1}")
                 for index in range(self._worker_count)
@@ -466,7 +478,12 @@ class ScheduleManager:
 
     async def _loop(self) -> None:
         while not self._stop.is_set():
-            self.tick(utc_now())
+            try:
+                self.tick(utc_now())
+            except Exception:
+                # A bad tick (a locked database, a broken row) must not end the loop for
+                # good; the next tick tries again.
+                logger.exception("Schedule tick failed")
             try:
                 await asyncio.wait_for(self._stop.wait(), timeout=15)
             except TimeoutError:
@@ -474,71 +491,86 @@ class ScheduleManager:
 
     def tick(self, now: datetime) -> None:
         for schedule in self.store.due_schedules(now):
-            scheduled_for = schedule.next_run_at
-            if scheduled_for is None:
-                continue
-            while now - scheduled_for.astimezone(UTC) > timedelta(seconds=90):
-                next_run = next_schedule_occurrence(
-                    weekdays=schedule.weekdays,
-                    local_time=schedule.local_time,
-                    timezone_name=schedule.timezone,
-                    after=scheduled_for,
-                )
-                self.store.record_schedule_occurrence(
-                    schedule_id=schedule.id,
-                    scheduled_for=scheduled_for,
-                    status="missed",
-                    details="Local server was offline or unavailable during the grace window.",
-                )
-                self.store.advance_schedule(
-                    schedule.id,
-                    next_run_at=next_run,
-                    last_run_at=scheduled_for,
-                    last_result="missed",
-                )
-                scheduled_for = next_run
-                if scheduled_for > now:
-                    break
-            if scheduled_for > now:
-                continue
+            try:
+                self._tick_schedule(schedule, now)
+            except Exception:
+                # One schedule that fails must not keep the others from running.
+                logger.exception("Schedule %s could not be processed", schedule.id)
+
+    def _tick_schedule(self, schedule: Schedule, now: datetime) -> None:
+        scheduled_for = schedule.next_run_at
+        if scheduled_for is None:
+            return
+        while now - scheduled_for.astimezone(UTC) > timedelta(seconds=90):
             next_run = next_schedule_occurrence(
                 weekdays=schedule.weekdays,
                 local_time=schedule.local_time,
                 timezone_name=schedule.timezone,
                 after=scheduled_for,
             )
-            mode = (
-                RunMode.AUTO_APPLY
-                if schedule.mode == ScheduleMode.AUTO_APPLY
-                else RunMode.PREVIEW
-            )
-            try:
-                run_id = self.runs.create_preview(
-                    RunCreate(course_id=schedule.course_id),
-                    trigger=RunTrigger.SCHEDULE,
-                    requested_mode=mode,
-                    schedule_id=schedule.id,
-                )
-            except Exception as error:
-                # A schedule that cannot start (its course left courses.yaml) must not stop the
-                # others, so it is recorded as failed and moved on to its next date.
-                run_id, status, details = None, "failed", safe_exception_summary(error)
-            else:
-                status, details = "queued", "Scheduled occurrence queued."
+            # The schedule may have been deleted, disabled or moved since this tick read
+            # it; then the occurrence is not recorded and the user's change stands.
+            if not self.store.schedule_still_due(schedule.id, scheduled_for):
+                return
             self.store.record_schedule_occurrence(
                 schedule_id=schedule.id,
                 scheduled_for=scheduled_for,
-                status=status,
-                run_id=run_id,
-                details=details,
+                status="missed",
+                details="Local server was offline or unavailable during the grace window.",
             )
-            self.store.advance_schedule(
+            if not self.store.advance_schedule(
                 schedule.id,
                 next_run_at=next_run,
                 last_run_at=scheduled_for,
-                last_result=status,
+                last_result="missed",
+                expected_next_run_at=scheduled_for,
+            ):
+                return
+            scheduled_for = next_run
+            if scheduled_for > now:
+                return
+        next_run = next_schedule_occurrence(
+            weekdays=schedule.weekdays,
+            local_time=schedule.local_time,
+            timezone_name=schedule.timezone,
+            after=scheduled_for,
+        )
+        if not self.store.schedule_still_due(schedule.id, scheduled_for):
+            return
+        mode = RunMode.AUTO_APPLY if schedule.mode == ScheduleMode.AUTO_APPLY else RunMode.PREVIEW
+        try:
+            run_id = self.runs.create_preview(
+                RunCreate(course_id=schedule.course_id),
+                trigger=RunTrigger.SCHEDULE,
+                requested_mode=mode,
+                schedule_id=schedule.id,
             )
-
+        except Exception as error:
+            # A schedule that cannot start (its course left courses.yaml) must not stop the
+            # others, so it is recorded as failed and moved on to its next date.
+            run_id, status, details = None, "failed", safe_exception_summary(error)
+        else:
+            status, details = "queued", "Scheduled occurrence queued."
+        occurrence = self.store.record_schedule_occurrence(
+            schedule_id=schedule.id,
+            scheduled_for=scheduled_for,
+            status=status,
+            run_id=run_id,
+            details=details,
+        )
+        if occurrence is None:
+            # Deleted between the check and the run: a run for a schedule that no longer
+            # exists should not go on to apply anything.
+            if run_id is not None:
+                self.runs.cancel(run_id)
+            return
+        self.store.advance_schedule(
+            schedule.id,
+            next_run_at=next_run,
+            last_run_at=scheduled_for,
+            last_result=status,
+            expected_next_run_at=scheduled_for,
+        )
 
 def next_schedule_occurrence(
     *,

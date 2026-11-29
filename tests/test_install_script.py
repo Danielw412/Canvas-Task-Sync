@@ -27,7 +27,10 @@ def _run(tmp_path: Path, directory: str) -> subprocess.CompletedProcess[str]:
     )
 
 
-@pytest.mark.parametrize("directory", ["R&D", "has space", "a|b", "100%"])
+@pytest.mark.parametrize(
+    "directory",
+    ["R&D", "has space", "a|b", "100%", "back\\slash", "it's", 'say"hi"', "cost$5"],
+)
 def test_the_install_script_refuses_a_path_systemd_cannot_hold(tmp_path, directory):
     result = _run(tmp_path, directory)
 

@@ -220,7 +220,20 @@ class GoogleAuthorizationManager:
                 message=message,
             )
             raise GoogleAuthorizationError("google_token_exchange_failed", message) from error
-        persist_authorized_credentials(self.root_dir, credentials)
+        try:
+            persist_authorized_credentials(self.root_dir, credentials)
+        except Exception as error:
+            # Without this the attempt stays "pending" until it expires while retries are
+            # refused as already used, so the page would poll for minutes for nothing.
+            message = "Google authorized the app, but the token could not be saved. Try again."
+            self._record(
+                matched,
+                entry,
+                status="failed",
+                code="google_token_save_failed",
+                message=message,
+            )
+            raise GoogleAuthorizationError("google_token_save_failed", message) from error
         self._record(
             matched,
             entry,
@@ -286,10 +299,10 @@ class GoogleAuthorizationManager:
         code: str | None,
         message: str | None,
     ) -> None:
-        entry.status = status
-        entry.error_code = code
-        entry.message = message
         with self._lock:
+            entry.status = status
+            entry.error_code = code
+            entry.message = message
             self._pending[state] = entry
 
     def _match_key_locked(self, state: str) -> str | None:

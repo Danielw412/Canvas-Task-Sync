@@ -14,6 +14,14 @@ class GoogleTasksError(RuntimeError):
     pass
 
 
+class GoogleDueDateRejected(GoogleTasksError):
+    """Google kept another due date than the one written; ``actual`` is what it holds."""
+
+    def __init__(self, message: str, *, actual: date | None) -> None:
+        super().__init__(message)
+        self.actual = actual
+
+
 def date_from_google_due(value: str | None) -> date | None:
     if not value:
         return None
@@ -182,9 +190,10 @@ class GoogleTasksClient:
         if date_from_google_due(verified.due) != due_date:
             expected = due_date.isoformat() if due_date else "no due date"
             actual = date_from_google_due(verified.due)
-            raise GoogleTasksError(
+            raise GoogleDueDateRejected(
                 f"Google Task '{task_id}' did not retain due date {expected}; "
-                f"server returned {actual.isoformat() if actual else 'no due date'}."
+                f"server returned {actual.isoformat() if actual else 'no due date'}.",
+                actual=actual,
             )
         return verified
 
