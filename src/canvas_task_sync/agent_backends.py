@@ -7,7 +7,9 @@ whichever agent read the agenda.
 
 A turn runs through the agent's SDK (``claude-agent-sdk`` or ``openai-codex``) on this
 machine, signed in with this machine's own Claude Code or Codex account, so it draws from
-that subscription's usage. Every turn is locked down to the extraction itself: no tools,
+that subscription's usage. When a token proxy router is configured (see ``agent_router``),
+the same SDK sends the turn to the router instead, which spends one of the subscription
+accounts it holds. Every turn is locked down to the extraction itself: no tools,
 no MCP servers, no plugins, skills, or user settings, a throwaway working directory, no
 persisted session, and an environment stripped of every secret. Agenda content is
 untrusted and is never given a way to reach this machine's files or the network.
@@ -39,8 +41,11 @@ from typing import Any, TypeVar
 
 from canvas_task_sync.agent_status import (
     SIGN_IN_HINTS,
+    AgentRouter,
+    AgentRouterError,
     agent_concurrency,
     agent_environment_overrides,
+    agent_router,
 )
 from canvas_task_sync.agent_tools import AgentToolset
 from canvas_task_sync.configuration import ResolvedExtractionAgent, agent_model_option
@@ -168,6 +173,13 @@ def parse_agent_candidates(payload: Any) -> list[GeminiTaskCandidate]:
         raise AgentExtractionError(
             "The agent's reply did not match the task schema.", retryable=True
         ) from error
+
+
+def _configured_router() -> AgentRouter | None:
+    try:
+        return agent_router()
+    except AgentRouterError as error:
+        raise AgentExtractionError(str(error)) from error
 
 
 def _ordered_images(
@@ -346,6 +358,7 @@ class ClaudeAgentBackend(AgentBackend):
         from claude_agent_sdk import ClaudeAgentOptions
 
         turn = turn or extraction_turn()
+        router = _configured_router()
         servers: dict[str, Any] = {}
         allowed: list[str] = []
         if turn.toolset is not None:
@@ -372,6 +385,8 @@ class ClaudeAgentBackend(AgentBackend):
             cwd=cwd,
             env={
                 **agent_environment_overrides(),
+                # Set after the secrets are blanked: the router's own address and key.
+                **(router.claude_environment() if router else {}),
                 "CLAUDE_AGENT_SDK_CLIENT_APP": "canvas-task-sync",
             },
             # Agenda text is untrusted: an "@/path" inside it must not attach a local file.
@@ -543,7 +558,9 @@ def codex_mcp_server_names(config_path: Path | None = None) -> list[str]:
     )
 
 
-def codex_config_overrides(config_path: Path | None = None) -> tuple[str, ...]:
+def codex_config_overrides(
+    config_path: Path | None = None, router: AgentRouter | None = None
+) -> tuple[str, ...]:
     return (
         *(f"features.{feature}=false" for feature in CODEX_DISABLED_FEATURES),
         'web_search="disabled"',
@@ -553,6 +570,7 @@ def codex_config_overrides(config_path: Path | None = None) -> tuple[str, ...]:
             f"mcp_servers.{name}.enabled=false"
             for name in codex_mcp_server_names(config_path)
         ),
+        *(router.codex_config_overrides() if router else ()),
     )
 
 
@@ -645,11 +663,15 @@ class CodexAgentBackend(AgentBackend):
         from openai_codex.generated.v2_all import GetAccountParams, ReasoningEffort
 
         turn = turn or extraction_turn()
+        router = _configured_router()
         with tempfile.TemporaryDirectory(prefix="canvas-task-sync-codex-") as cwd:
             config = CodexConfig(
-                config_overrides=codex_config_overrides(),
+                config_overrides=codex_config_overrides(router=router),
                 cwd=cwd,
-                env=agent_environment_overrides(),
+                env={
+                    **agent_environment_overrides(),
+                    **(router.codex_environment() if router else {}),
+                },
                 client_name="canvas_task_sync",
                 client_title="Canvas Task Sync",
             )
@@ -682,7 +704,9 @@ class CodexAgentBackend(AgentBackend):
             watcher = threading.Thread(target=watch, name="codex-turn-watch", daemon=True)
             watcher.start()
             try:
-                _require_chatgpt_sign_in(client.account_read(GetAccountParams()))
+                if router is None:
+                    # Through a router there is no local account: the router holds them.
+                    _require_chatgpt_sign_in(client.account_read(GetAccountParams()))
                 started = client.thread_start(self._thread_params(cwd, turn))
                 thread = Thread(client, started.thread.id)
                 inputs: list[Any] = [TextInput(prompt)]

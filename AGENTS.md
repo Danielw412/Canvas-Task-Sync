@@ -35,6 +35,10 @@ The web app and Chrome extension are control/acquisition layers around that same
 - `agent_status.py` — standard-library only, so the web process may import it: locates each SDK's
   bundled CLI, the quick file-based sign-in status, `claude auth status` / `codex login status`
   checks that start no turn, the secret-free agent environment, and the concurrency setting.
+  Also the optional token proxy router (`agent_router`, from `CANVAS_TASK_SYNC_AGENT_ROUTER_URL`
+  and `CANVAS_TASK_SYNC_AGENT_ROUTER_KEY` in `.env`): when set, both agents send turns to it
+  (Claude via `ANTHROPIC_BASE_URL`/`ANTHROPIC_AUTH_TOKEN`, Codex via a router `model_provider`),
+  and the status checks list the router's models instead of asking the local sign-ins.
 - `scheduling.py` — authoritative deadline/date policy and conversion from extracted candidates to deterministic draft tasks. Date bugs belong here. A row may state its own dates (`metadata.row_dates`, as a daily slide's heading does) instead of being walked from the start of the week, and the due date of the one Canvas assignment linked from a task's evidence fills in timing the source leaves unstated — never for an assessment, and never over a stated date or weekday.
 - `identity.py` — durable logical IDs and conservative matching across source edits/reordering. Never base primary identity on Gemini wording. Evidence is compared with dates stripped, and differing item numbers ("Unit 2" vs "Unit 3") never match.
 - `planner.py` — desired-vs-Google reconciliation and action selection. Owns create/update/unchanged/uncertain/source-missing/remote-missing behavior, and carry-over: each Canvas week is its own source, so an open task from an earlier week's agenda is adopted (not duplicated) when the item reappears.
@@ -157,9 +161,12 @@ New formats should do acquisition only, register through `create_source_adapter`
 - Browser captures remain bounded and memory-only; do not persist screenshots/page content or accept credential-like metadata.
 - Keep the web server loopback-only. Do not weaken host/origin/CSRF/extension-token checks.
 - Persisted run/support data must pass the redaction layer.
-- Claude and Codex draw from this machine's subscription sign-ins, never an API key: keep the
-  pay-per-token keys out of their environment, keep the API-key refusals in both backends, and
-  never copy `~/.claude` or `~/.codex` between machines. Agents get no tools, MCP servers, plugins,
+- Claude and Codex draw from subscription usage, never an API key: either this machine's own
+  sign-ins or the configured token proxy router, which holds the subscription accounts itself.
+  Keep the pay-per-token keys out of their environment, keep the API-key refusals in both
+  backends, and never copy `~/.claude` or `~/.codex` between machines. The router key goes only
+  to the configured router (plain HTTP only on loopback) and is injected after the secrets are
+  blanked. Agents get no tools, MCP servers, plugins,
   user settings, or saved sessions, and never Canvas, Google, or Gemini secrets. The one
   exception is the agenda verifier's turn, which gets only `canvas_tools`: in-process, read-only,
   scoped to the configured course, and following only links it was shown.

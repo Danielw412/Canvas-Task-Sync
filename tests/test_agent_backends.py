@@ -24,8 +24,12 @@ from canvas_task_sync.agent_backends import (
     parse_agent_candidates,
 )
 from canvas_task_sync.agent_status import (
+    AgentRouter,
+    AgentRouterError,
     agent_environment,
     agent_environment_overrides,
+    agent_router,
+    check_agent_router,
     quick_agent_status,
 )
 from canvas_task_sync.configuration import (
@@ -530,3 +534,144 @@ def test_structured_turns_retry_once_with_a_fresh_tool_budget():
     with pytest.raises(AgentExtractionError, match="usage limit"):
         failing.run_structured("check", _turn(failing.toolset), parse)
     assert len(failing.turns) == 1
+
+
+# --- The token proxy router -------------------------------------------------------------
+
+
+@pytest.fixture
+def router_env(monkeypatch):
+    monkeypatch.setenv("CANVAS_TASK_SYNC_AGENT_ROUTER_URL", "http://127.0.0.1:8317/")
+    monkeypatch.setenv("CANVAS_TASK_SYNC_AGENT_ROUTER_KEY", "router-key")
+    return monkeypatch
+
+
+def test_no_router_settings_keep_each_agents_own_sign_in(monkeypatch):
+    monkeypatch.delenv("CANVAS_TASK_SYNC_AGENT_ROUTER_URL", raising=False)
+    monkeypatch.delenv("CANVAS_TASK_SYNC_AGENT_ROUTER_KEY", raising=False)
+    assert agent_router() is None
+    options = ClaudeAgentBackend("claude-sonnet-5-5", "high").options("/tmp/run", print)
+    assert "ANTHROPIC_BASE_URL" not in options.env
+    assert not any("model_provider" in item for item in codex_config_overrides())
+
+
+@pytest.mark.parametrize(
+    ("url", "key", "problem"),
+    [
+        ("http://127.0.0.1:8317", "", "ROUTER_KEY"),
+        ("", "router-key", "ROUTER_URL"),
+        ("http://router.example.com", "router-key", "https"),
+        ("ftp://127.0.0.1", "router-key", "http(s)"),
+        ("http://user:pw@127.0.0.1:8317", "router-key", "http(s)"),
+        ("http://127.0.0.1:8317", "two words", "without spaces"),
+    ],
+)
+def test_unusable_router_settings_are_reported_not_ignored(monkeypatch, url, key, problem):
+    monkeypatch.setenv("CANVAS_TASK_SYNC_AGENT_ROUTER_URL", url)
+    monkeypatch.setenv("CANVAS_TASK_SYNC_AGENT_ROUTER_KEY", key)
+    with pytest.raises(AgentRouterError, match=problem.replace("(", r"\(").replace(")", r"\)")):
+        agent_router()
+    with pytest.raises(AgentExtractionError):
+        ClaudeAgentBackend("claude-sonnet-5-5", "high").options("/tmp/run", print)
+
+
+def test_router_accepts_https_anywhere_and_drops_a_trailing_v1(monkeypatch):
+    monkeypatch.setenv("CANVAS_TASK_SYNC_AGENT_ROUTER_URL", "https://hub.example.ts.net:8443/v1")
+    monkeypatch.setenv("CANVAS_TASK_SYNC_AGENT_ROUTER_KEY", "router-key")
+    router = agent_router()
+    assert router is not None and router.url == "https://hub.example.ts.net:8443"
+    assert "router-key" not in repr(router)
+
+
+def test_claude_turns_reach_the_router_with_its_key_and_no_other_secret(router_env):
+    router_env.setenv("CANVAS_TOKEN", "secret")
+    router_env.setenv("ANTHROPIC_API_KEY", "pay-per-token")
+    router_env.setenv("CLAUDE_CODE_OAUTH_TOKEN", "subscription")
+    options = ClaudeAgentBackend("claude-sonnet-5-5", "high").options("/tmp/run", print)
+    assert options.env["ANTHROPIC_BASE_URL"] == "http://127.0.0.1:8317"
+    assert options.env["ANTHROPIC_AUTH_TOKEN"] == "router-key"
+    assert options.env["ANTHROPIC_API_KEY"] == "" and options.env["CANVAS_TOKEN"] == ""
+    assert options.env["CLAUDE_CODE_OAUTH_TOKEN"] == ""
+    # The router's own settings are not passed through under their own names.
+    assert options.env["CANVAS_TASK_SYNC_AGENT_ROUTER_KEY"] == ""
+    assert options.tools == [] and options.setting_sources == []
+
+
+def test_codex_turns_use_the_router_as_their_model_provider(router_env, tmp_path):
+    overrides = codex_config_overrides(tmp_path / "missing.toml", router=agent_router())
+    assert 'model_provider="canvas_task_sync_router"' in overrides
+    assert (
+        'model_providers.canvas_task_sync_router.base_url="http://127.0.0.1:8317/v1"'
+        in overrides
+    )
+    assert 'model_providers.canvas_task_sync_router.wire_api="responses"' in overrides
+    assert (
+        'model_providers.canvas_task_sync_router.env_key="CANVAS_TASK_SYNC_ROUTER_API_KEY"'
+        in overrides
+    )
+    assert not any("router-key" in item for item in overrides)
+    assert "features.shell_tool=false" in overrides
+    assert agent_router().codex_environment() == {"CANVAS_TASK_SYNC_ROUTER_API_KEY": "router-key"}
+
+
+def test_quick_status_reports_the_router_instead_of_a_local_sign_in(router_env, tmp_path):
+    router_env.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude"))
+    router_env.delenv("CLAUDE_CODE_OAUTH_TOKEN", raising=False)
+    status = quick_agent_status("claude")
+    assert status.ready is True and "Token router" in status.detail
+    router_env.setenv("CANVAS_TASK_SYNC_AGENT_ROUTER_KEY", "")
+    assert quick_agent_status("codex").ready is False
+
+
+class _RouterHandler:
+    """A one-route stand-in for the router's model list."""
+
+    def __init__(self, status: int, models: list[str]) -> None:
+        self.status = status
+        self.models = models
+        self.authorization: str | None = None
+
+
+@pytest.fixture
+def fake_router():
+    import json
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    state = _RouterHandler(200, ["claude-sonnet-5-5", "gpt-6-luna"])
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):  # noqa: N802
+            state.authorization = self.headers.get("Authorization")
+            body = json.dumps({"data": [{"id": model} for model in state.models]}).encode()
+            self.send_response(state.status)
+            self.send_header("Content-Type", "application/json")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    yield state, f"http://127.0.0.1:{server.server_address[1]}"
+    server.shutdown()
+    server.server_close()
+
+
+def test_the_router_check_lists_models_with_the_key(fake_router):
+    state, url = fake_router
+    router = AgentRouter(url=url, key="router-key")
+    status = check_agent_router(router, "codex")
+    assert status.ready is True and "1 Codex models" in status.detail
+    assert state.authorization == "Bearer router-key"
+    state.models = ["claude-sonnet-5-5"]
+    assert check_agent_router(router, "codex").ready is False
+    state.status = 401
+    rejected = check_agent_router(router, "claude")
+    assert rejected.ready is False and "rejected" in rejected.detail
+
+
+def test_an_unreachable_router_is_not_ready():
+    status = check_agent_router(AgentRouter(url="http://127.0.0.1:9", key="k"), "claude", timeout=2)
+    assert status.ready is False and "could not be reached" in status.detail

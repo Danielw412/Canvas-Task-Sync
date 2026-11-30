@@ -3,17 +3,25 @@
 Standard library only: the web process imports this for its status lines, and it must not
 load either SDK to do so. Both SDKs ship their own CLI binary; every check here runs that
 same binary, so a status line describes exactly what a run would use.
+
+When a token proxy router is configured (``CANVAS_TASK_SYNC_AGENT_ROUTER_URL`` and
+``CANVAS_TASK_SYNC_AGENT_ROUTER_KEY``), both agents send their turns to it instead, and it
+picks one of the subscription accounts it holds. The checks here then ask the router.
 """
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import re
 import subprocess
+import urllib.error
+import urllib.request
 from dataclasses import dataclass
 from importlib.util import find_spec
 from pathlib import Path
+from urllib.parse import urlsplit
 
 # Everything that looks like a credential is kept from the agents: Canvas, Google, and
 # Gemini secrets, and the pay-per-token API keys (ANTHROPIC_API_KEY, OPENAI_API_KEY,
@@ -59,6 +67,146 @@ def agent_environment_overrides() -> dict[str, str]:
 def agent_environment() -> dict[str, str]:
     """This process's environment without its secrets, for a subprocess we start."""
     return {key: value for key, value in os.environ.items() if not _is_secret(key)}
+
+
+# --- Token proxy router -------------------------------------------------------------------
+
+ROUTER_URL_ENV = "CANVAS_TASK_SYNC_AGENT_ROUTER_URL"
+ROUTER_KEY_ENV = "CANVAS_TASK_SYNC_AGENT_ROUTER_KEY"
+# The variable a Codex turn reads the router key from (its provider's ``env_key``).
+CODEX_ROUTER_KEY_ENV = "CANVAS_TASK_SYNC_ROUTER_API_KEY"
+CODEX_ROUTER_PROVIDER = "canvas_task_sync_router"
+
+
+class AgentRouterError(ValueError):
+    """The router settings are present but unusable."""
+
+
+@dataclass(frozen=True)
+class AgentRouter:
+    """A self-hosted router that serves both agents from the subscription accounts it holds.
+
+    It speaks the Anthropic Messages API at ``url`` and the OpenAI Responses API at
+    ``url/v1``. ``key`` is the router's own client key, not a provider API key: the router
+    spends plan usage, never pay-per-token credit.
+    """
+
+    url: str
+    key: str
+
+    def __repr__(self) -> str:  # Keep the key out of logs and tracebacks.
+        return f"AgentRouter(url={self.url!r})"
+
+    def claude_environment(self) -> dict[str, str]:
+        return {
+            "ANTHROPIC_BASE_URL": self.url,
+            "ANTHROPIC_AUTH_TOKEN": self.key,
+            # A Claude Code sign-in token would otherwise compete with the router's key.
+            "CLAUDE_CODE_OAUTH_TOKEN": "",
+        }
+
+    def codex_environment(self) -> dict[str, str]:
+        return {CODEX_ROUTER_KEY_ENV: self.key}
+
+    def codex_config_overrides(self) -> tuple[str, ...]:
+        table = f"model_providers.{CODEX_ROUTER_PROVIDER}"
+        return (
+            f'model_provider="{CODEX_ROUTER_PROVIDER}"',
+            f'{table}.name="Token Proxy Router"',
+            f"{table}.base_url={json.dumps(self.url + '/v1')}",
+            f'{table}.wire_api="responses"',
+            f'{table}.env_key="{CODEX_ROUTER_KEY_ENV}"',
+            f"{table}.requires_openai_auth=false",
+        )
+
+
+def _loopback_host(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def agent_router() -> AgentRouter | None:
+    """The configured router, or None when agents use this machine's own sign-ins.
+
+    Raises ``AgentRouterError`` when only half of it is set or the address is unsafe: the
+    key travels in every request, so plain HTTP is accepted only on loopback.
+    """
+    url = (os.getenv(ROUTER_URL_ENV) or "").strip().rstrip("/")
+    key = (os.getenv(ROUTER_KEY_ENV) or "").strip()
+    if not url and not key:
+        return None
+    if not url or not key:
+        missing = ROUTER_URL_ENV if not url else ROUTER_KEY_ENV
+        raise AgentRouterError(f"The token router is half configured: set {missing} in .env.")
+    parts = urlsplit(url)
+    host = parts.hostname or ""
+    if (
+        parts.scheme not in {"http", "https"}
+        or not host
+        or parts.username
+        or parts.password
+        or parts.query
+        or parts.fragment
+    ):
+        raise AgentRouterError(
+            f"{ROUTER_URL_ENV} must be an http(s) address like http://127.0.0.1:8317."
+        )
+    if parts.scheme == "http" and not _loopback_host(host):
+        raise AgentRouterError(
+            f"{ROUTER_URL_ENV} must use https unless the router is on this machine (loopback)."
+        )
+    if parts.path.endswith("/v1"):
+        url = url.removesuffix("/v1")
+    if any(character.isspace() or not character.isprintable() for character in key):
+        raise AgentRouterError(f"{ROUTER_KEY_ENV} must be one line without spaces.")
+    return AgentRouter(url=url, key=key)
+
+
+def _router_or_problem() -> tuple[AgentRouter | None, AgentSignIn | None]:
+    try:
+        return agent_router(), None
+    except AgentRouterError as error:
+        return None, AgentSignIn(False, str(error))
+
+
+def _router_label(router: AgentRouter) -> str:
+    return f"Token router at {router.url}"
+
+
+def check_agent_router(
+    router: AgentRouter, provider: str, *, timeout: float = 10.0
+) -> AgentSignIn:
+    """Ask the router whether it accepts the key and serves this agent's models.
+
+    Lists models only, so it starts no turn and uses no usage.
+    """
+    request = urllib.request.Request(
+        f"{router.url}/v1/models",
+        headers={"Authorization": f"Bearer {router.key}", "Accept": "application/json"},
+    )
+    label = _router_label(router)
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            payload = json.loads(response.read(1_048_576).decode("utf-8"))
+    except urllib.error.HTTPError as error:
+        if error.code in {401, 403}:
+            return AgentSignIn(False, f"{label} rejected {ROUTER_KEY_ENV}.")
+        return AgentSignIn(False, f"{label} answered HTTP {error.code}.")
+    except (OSError, ValueError) as error:
+        reason = getattr(error, "reason", None) or type(error).__name__
+        return AgentSignIn(False, f"{label} could not be reached: {reason}")
+    models = payload.get("data") if isinstance(payload, dict) else None
+    ids = [str(item.get("id")) for item in models or [] if isinstance(item, dict)]
+    prefix = "claude-" if provider == "claude" else "gpt-"
+    count = sum(1 for model in ids if model.startswith(prefix))
+    if not count:
+        account = "Claude" if provider == "claude" else "ChatGPT/Codex"
+        return AgentSignIn(False, f"{label} has no {account} account to serve this agent.")
+    return AgentSignIn(True, f"{label} · {count} {provider.title()} models")
 
 
 def _package_dir(module: str) -> Path | None:
@@ -114,6 +262,11 @@ def quick_agent_status(provider: str) -> AgentSignIn:
     label = provider.title()
     if not sdk_installed(provider):
         return AgentSignIn(False, INSTALL_HINT.format(label=label))
+    router, problem = _router_or_problem()
+    if problem is not None:
+        return problem
+    if router is not None:
+        return AgentSignIn(True, _router_label(router))
     if not _credentials_present(provider):
         return AgentSignIn(False, SIGN_IN_HINTS[provider])
     return AgentSignIn(True, f"{label} sign-in found on this machine")
@@ -125,6 +278,11 @@ def check_agent_sign_in(provider: str, *, timeout: float = 30.0) -> AgentSignIn:
     binary = agent_cli_path(provider)
     if binary is None:
         return AgentSignIn(False, INSTALL_HINT.format(label=label))
+    router, problem = _router_or_problem()
+    if problem is not None:
+        return problem
+    if router is not None:
+        return check_agent_router(router, provider, timeout=min(timeout, 10.0))
     command = [str(binary), "auth", "status"] if provider == "claude" else [
         str(binary),
         "login",

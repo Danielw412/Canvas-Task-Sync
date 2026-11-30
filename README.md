@@ -175,6 +175,21 @@ sign-in itself is an API key. Sign in once on that machine (`claude`, then `/log
 `codex login`), then use **Test sign-in** in Settings or `canvas-task-sync doctor`. Neither check
 starts a turn.
 
+To send both agents through a [Token Proxy Router](https://github.com/Danielw412/token-proxy-router)
+instead, which picks among the Claude and ChatGPT/Codex accounts it holds, add its address and
+one of its client keys to `.env`:
+
+```dotenv
+CANVAS_TASK_SYNC_AGENT_ROUTER_URL=http://127.0.0.1:8317
+CANVAS_TASK_SYNC_AGENT_ROUTER_KEY=<a client key from `tpr creds`>
+```
+
+Claude turns then reach it through `ANTHROPIC_BASE_URL`/`ANTHROPIC_AUTH_TOKEN`, and Codex turns
+through a router model provider on its Responses API (`/v1`). No local `claude` or `codex` sign-in
+is needed, and **Test sign-in** lists the router's models instead (still no turn). Plain HTTP is
+accepted only for a router on this machine; use its `https` tailnet address otherwise. Remove both
+lines to go back to the local sign-ins.
+
 Every agent gets the same prompt, the same screenshots, and the same candidate schema as Gemini,
 so evidence reconciliation, deadlines, identity, and planning are unchanged whichever one ran.
 An extraction turn is locked down to the extraction: no tools, no MCP servers, plugins, skills,
