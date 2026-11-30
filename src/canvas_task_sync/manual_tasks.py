@@ -6,7 +6,7 @@ from collections.abc import Callable
 from typing import Any
 
 from canvas_task_sync.configuration import ProjectSettings
-from canvas_task_sync.google_tasks import GoogleTasksError
+from canvas_task_sync.google_tasks import GoogleDueDateRejected, GoogleTasksError
 from canvas_task_sync.models import StateRecord, TaskType
 from canvas_task_sync.state import StateStore
 from canvas_task_sync.web_models import ManualTaskSave
@@ -14,6 +14,18 @@ from canvas_task_sync.web_models import ManualTaskSave
 
 class ManualTaskError(ValueError):
     pass
+
+
+class ManualTaskIncompleteError(GoogleTasksError):
+    """The Google Task exists and is tracked, but a later Google step failed.
+
+    ``logical_id`` lets a client edit the task it already has instead of creating it
+    again, which would leave a duplicate in Google Tasks.
+    """
+
+    def __init__(self, message: str, *, logical_id: str) -> None:
+        super().__init__(message)
+        self.logical_id = logical_id
 
 
 class ManualTaskService:
@@ -68,9 +80,6 @@ class ManualTaskService:
             notes=payload.details,
             due_date=payload.due_date,
         )
-        client.verify_due(tasklist_id, remote.id, payload.due_date)
-        if payload.completed:
-            client.set_task_completed(tasklist_id, remote.id, completed=True)
         logical_id = str(uuid.uuid4())
         source_key = f"manual:{logical_id}"
         record = StateRecord(
@@ -95,8 +104,16 @@ class ManualTaskService:
             tasklist_title=resolved_title,
             manually_managed=True,
         )
+        # Saved before the checks below, so a failure once the task exists cannot orphan it.
         with StateStore(self.settings.resolved_state_path, writable=True) as state:
             state.upsert_record(record)
+            state.try_backup()
+        try:
+            self._verify_due(client, record, payload)
+            if payload.completed:
+                client.set_task_completed(tasklist_id, remote.id, completed=True)
+        except GoogleTasksError as error:
+            raise ManualTaskIncompleteError(str(error), logical_id=logical_id) from error
         return logical_id
 
     def update(self, logical_id: str, payload: ManualTaskSave) -> None:
@@ -121,13 +138,6 @@ class ManualTaskService:
             notes=payload.details,
             due_date=payload.due_date,
         )
-        client.verify_due(record.tasklist_id, record.google_task_id, payload.due_date)
-        if (existing.status == "completed") != payload.completed:
-            client.set_task_completed(
-                record.tasklist_id,
-                record.google_task_id,
-                completed=payload.completed,
-            )
         updated = record.model_copy(
             update={
                 "source_url": payload.source_url,
@@ -146,8 +156,40 @@ class ManualTaskService:
                 "manually_managed": True,
             }
         )
+        # Saved before the checks below, so the dashboard matches what Google already holds.
         with StateStore(self.settings.resolved_state_path, writable=True) as state:
             state.upsert_record(updated)
+            state.try_backup()
+        self._verify_due(client, updated, payload)
+        if (existing.status == "completed") != payload.completed:
+            client.set_task_completed(
+                record.tasklist_id,
+                record.google_task_id,
+                completed=payload.completed,
+            )
+
+    def _verify_due(self, client: Any, record: StateRecord, payload: ManualTaskSave) -> None:
+        """Check Google kept the due date; if it kept another, track the one it kept."""
+        if not record.tasklist_id or not record.google_task_id:
+            raise ManualTaskError("This task is not linked to a writable Google Task.")
+        try:
+            client.verify_due(record.tasklist_id, record.google_task_id, payload.due_date)
+        except GoogleDueDateRejected as error:
+            requested = payload.due_date.isoformat() if payload.due_date else "no due date"
+            kept = error.actual.isoformat() if error.actual else "no due date"
+            corrected = record.model_copy(
+                update={
+                    "due_date": error.actual.isoformat() if error.actual else None,
+                    "due_uncertain": True,
+                    "due_uncertain_reason": (
+                        f"Google Tasks kept {kept} instead of the requested {requested}."
+                    ),
+                }
+            )
+            with StateStore(self.settings.resolved_state_path, writable=True) as state:
+                state.upsert_record(corrected)
+                state.try_backup()
+            raise
 
     def _client(self) -> Any:
         try:

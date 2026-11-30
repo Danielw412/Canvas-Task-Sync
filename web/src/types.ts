@@ -386,5 +386,6 @@ export interface ApiErrorShape {
     retryable: boolean
     field_errors?: Record<string, string[]> | null
     run_id?: number | null
+    logical_id?: string | null
   }
 }

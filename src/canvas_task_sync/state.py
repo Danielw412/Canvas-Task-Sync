@@ -1,9 +1,14 @@
 from __future__ import annotations
 
+import logging
+import os
 import sqlite3
+import tempfile
 from pathlib import Path
 
 from canvas_task_sync.models import ExtractionMode, ExtractionOutcome, StateRecord
+
+logger = logging.getLogger(__name__)
 
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS task_mappings (
@@ -135,6 +140,47 @@ class StateStore:
     def close(self) -> None:
         self.connection.close()
 
+    def backup(self) -> None:
+        """Keep a copy beside the database (state.sqlite3.bak).
+
+        This file is the only record of which Google Task belongs to which agenda item; lose it
+        and items whose due date moved are created again. The copy is written aside and swapped
+        in, so a failed copy never destroys the previous one.
+
+        The web app, the sync worker and the CLI are separate processes that share this
+        database but not a lock, so each copy is written to its own temporary file. Two
+        backups at once then race only on the final rename, which is atomic.
+        """
+        descriptor, name = tempfile.mkstemp(
+            prefix=f"{self.path.name}.bak.", suffix=".tmp", dir=self.path.parent
+        )
+        os.close(descriptor)
+        temporary = Path(name)
+        try:
+            target = sqlite3.connect(temporary)
+            try:
+                self.connection.backup(target)
+            finally:
+                target.close()
+            temporary.replace(self.path.with_name(f"{self.path.name}.bak"))
+        except BaseException:
+            temporary.unlink(missing_ok=True)
+            raise
+
+    def try_backup(self) -> str | None:
+        """Back up without raising, for callers whose real work has already committed.
+
+        Returns a short description of the failure, or None when the copy was written. A
+        failed copy leaves the previous one in place, so it is worth reporting but not worth
+        failing a sync or a task save that Google and the database already hold.
+        """
+        try:
+            self.backup()
+        except (OSError, sqlite3.Error) as error:
+            logger.warning("Could not back up %s: %s", self.path, error)
+            return f"{type(error).__name__}: {error}"
+        return None
+
     def __enter__(self) -> StateStore:
         return self
 
@@ -142,10 +188,8 @@ class StateStore:
         self.close()
 
     def _task_mapping_column_names(self) -> set[str]:
-        try:
-            rows = self.connection.execute("PRAGMA table_info(task_mappings)").fetchall()
-        except sqlite3.OperationalError:
-            return set()
+        # An absent table is an empty result, not an error; any other failure should surface.
+        rows = self.connection.execute("PRAGMA table_info(task_mappings)").fetchall()
         return {str(row[1]) for row in rows}
 
     def _migrate_task_mappings(self) -> None:
@@ -175,7 +219,11 @@ class StateStore:
                 f"SELECT {self._record_select()} FROM task_mappings {where} ORDER BY {order_by}",
                 parameters,
             ).fetchall()
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as error:
+            # A database that has no table yet holds nothing; a locked or broken one must not
+            # look the same, or a preview would be built as if no task were tracked.
+            if "no such table" not in str(error):
+                raise
             return []
         return [StateRecord.model_validate(dict(row)) for row in rows]
 

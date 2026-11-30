@@ -44,7 +44,7 @@ from canvas_task_sync.configuration_service import (
     MAX_CREDENTIAL_FILE_BYTES,
     ConfigurationService,
 )
-from canvas_task_sync.control_store import ControlStore
+from canvas_task_sync.control_store import ActiveRunError, ControlStore
 from canvas_task_sync.google_oauth import (
     GoogleAuthorizationError,
     GoogleAuthorizationManager,
@@ -58,7 +58,11 @@ from canvas_task_sync.health import (
     gemini_health_check,
     run_health_checks,
 )
-from canvas_task_sync.manual_tasks import ManualTaskError, ManualTaskService
+from canvas_task_sync.manual_tasks import (
+    ManualTaskError,
+    ManualTaskIncompleteError,
+    ManualTaskService,
+)
 from canvas_task_sync.memory import release_memory
 from canvas_task_sync.models import AcquisitionStrategy
 from canvas_task_sync.redaction import safe_exception_summary, sanitize
@@ -236,9 +240,16 @@ def create_web_app(
         "testserver",
         *loopback_host_headers(*dashboard_ports),
     }
+    # The Vite dev server is trusted only on request. Port 5173 is the default for every Vite
+    # project, so otherwise any page served there could call this API.
+    dev_origins = (
+        ("http://127.0.0.1:5173", "http://localhost:5173")
+        if os.getenv("CANVAS_TASK_SYNC_DEV") == "1"
+        else ()
+    )
     allowed_mutation_origins = {
-        f"http://{host}" for host in loopback_host_headers(*dashboard_ports, 5173, simple_port)
-    }
+        f"http://{host}" for host in loopback_host_headers(*dashboard_ports, simple_port)
+    } | set(dev_origins)
 
     app = FastAPI(
         title="Canvas Task Sync Control Center",
@@ -255,8 +266,7 @@ def create_web_app(
     app.add_middleware(
         CORSMiddleware,
         allow_origins=[
-            "http://127.0.0.1:5173",
-            "http://localhost:5173",
+            *dev_origins,
             f"http://127.0.0.1:{simple_port}",
             f"http://localhost:{simple_port}",
         ],
@@ -357,6 +367,7 @@ def create_web_app(
                 message=str(detail.get("message", "Request failed.")),
                 retryable=bool(detail.get("retryable", False)),
                 run_id=detail.get("run_id"),
+                logical_id=detail.get("logical_id"),
             )
         return _error_response(
             status_code=error.status_code,
@@ -452,6 +463,16 @@ def create_web_app(
             logical_id = runtime.manual_tasks.create(payload)
         except ManualTaskError as error:
             raise _http_error(422, "manual_task_invalid", str(error)) from None
+        except ManualTaskIncompleteError as error:
+            # The task exists and is tracked: the client gets its id to edit it with PUT,
+            # and is told not to retry the create, which would duplicate it in Google.
+            raise _http_error(
+                502,
+                "google_tasks_write_incomplete",
+                f"The task was created and is tracked, but Google Tasks failed afterwards: "
+                f"{error}. Edit it instead of creating it again.",
+                logical_id=error.logical_id,
+            ) from None
         except GoogleTasksError as error:
             raise _http_error(502, "google_tasks_write_failed", str(error)) from None
         task = runtime.tracked_tasks.get(logical_id)
@@ -1171,7 +1192,18 @@ def create_web_app(
 
     @api.delete("/history", status_code=204)
     def clear_history(request: Request) -> Response:
-        _runtime(request).store.clear_history()
+        runtime = _runtime(request)
+        # A run still writing its progress would fail on the rows deleted under it and stop
+        # halfway. The store checks and deletes in one transaction, so a run queued from
+        # another tab or by the scheduler cannot slip in between.
+        try:
+            runtime.store.clear_history()
+        except ActiveRunError as error:
+            raise _http_error(
+                409,
+                "run_active",
+                "A run is in progress. Wait for it to finish before clearing history.",
+            ) from error
         return Response(status_code=204)
 
     @api.get("/diagnostics", response_model=DiagnosticsResponse)
@@ -1358,15 +1390,19 @@ def _http_error(
     *,
     retryable: bool = False,
     run_id: int | None = None,
+    logical_id: str | None = None,
 ) -> HTTPException:
+    detail: dict[str, Any] = {
+        "code": code,
+        "message": message,
+        "retryable": retryable,
+        "run_id": run_id,
+    }
+    if logical_id is not None:
+        detail["logical_id"] = logical_id
     return HTTPException(
         status_code=status_code,
-        detail={
-            "code": code,
-            "message": message,
-            "retryable": retryable,
-            "run_id": run_id,
-        },
+        detail=detail,
     )
 
 
@@ -1407,6 +1443,7 @@ def _error_response(
     retryable: bool = False,
     field_errors: dict[str, list[str]] | None = None,
     run_id: int | None = None,
+    logical_id: str | None = None,
 ) -> JSONResponse:
     detail = ApiErrorDetail(
         code=code,
@@ -1414,6 +1451,7 @@ def _error_response(
         retryable=retryable,
         field_errors=field_errors,
         run_id=run_id,
+        logical_id=logical_id,
     )
     return JSONResponse(status_code=status_code, content={"error": detail.model_dump(mode="json")})
 

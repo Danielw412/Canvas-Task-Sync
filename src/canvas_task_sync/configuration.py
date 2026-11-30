@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import re
 from datetime import date, timedelta
 from pathlib import Path
@@ -7,10 +8,25 @@ from typing import Annotated, Literal
 from urllib.parse import urlparse
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-import yaml
 from pydantic import BaseModel, Field, field_validator, model_validator
+from ruamel.yaml import YAML
+from ruamel.yaml.constructor import SafeConstructor
 
 from canvas_task_sync.models import ActionKind, DueRelation, ExtractionMode
+
+# The name the Canvas source reads first, so a token saved in Settings wins over the older
+# CANVAS_API_TOKEN / CANVAS_API_KEY spellings it also accepts.
+CANVAS_TOKEN_ENV = "CANVAS_TOKEN"
+CANVAS_TOKEN_ENV_NAMES = (CANVAS_TOKEN_ENV, "CANVAS_API_TOKEN", "CANVAS_API_KEY")
+
+
+def canvas_token_from_env() -> str | None:
+    for name in CANVAS_TOKEN_ENV_NAMES:
+        value = os.getenv(name)
+        if value:
+            return value
+    return None
+
 
 WEEKDAY_NAMES = {
     "mon": 0,
@@ -504,11 +520,37 @@ class ProjectSettings(BaseModel):
         return self.root_dir / self.state_path
 
 
+class _ConfigConstructor(SafeConstructor):
+    """YAML 1.2's safe loader, except that ``12e3`` stays the string it looks like.
+
+    YAML 1.2 reads a plain scalar such as ``12e3`` as a float, where PyYAML (YAML 1.1)
+    kept it as a string because 1.1 floats need a dot. A page ID or prefix that happens
+    to look like that would otherwise turn into ``12000.0`` and fail validation. No
+    setting here is a float, so a mantissa without a dot is always meant as text.
+    """
+
+    def construct_yaml_float(self, node):  # type: ignore[no-untyped-def]
+        if "." not in node.value:
+            return self.construct_scalar(node)
+        return super().construct_yaml_float(node)
+
+
+_ConfigConstructor.add_constructor(
+    "tag:yaml.org,2002:float", _ConfigConstructor.construct_yaml_float
+)
+
+
+def _config_yaml() -> YAML:
+    yaml = YAML(typ="safe")
+    yaml.Constructor = _ConfigConstructor
+    return yaml
+
+
 def load_settings(path: Path) -> ProjectSettings:
     config_path = path.resolve()
     if not config_path.exists():
         raise FileNotFoundError(f"Configuration file not found: {config_path}")
-    raw = yaml.safe_load(config_path.read_text(encoding="utf-8"))
+    raw = _config_yaml().load(config_path.read_text(encoding="utf-8"))
     settings = ProjectSettings.model_validate(raw)
     settings.root_dir = config_path.parent.parent
     return settings

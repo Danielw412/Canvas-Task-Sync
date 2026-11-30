@@ -7,10 +7,11 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from dotenv import dotenv_values
+from dotenv import set_key
 from ruamel.yaml import YAML
 
 from canvas_task_sync.configuration import (
+    CANVAS_TOKEN_ENV,
     ExtractionAgentSettings,
     ProjectSettings,
     load_settings,
@@ -18,18 +19,6 @@ from canvas_task_sync.configuration import (
 from canvas_task_sync.web_models import CourseSave
 
 MAX_CREDENTIAL_FILE_BYTES = 128 * 1024
-# The name the Canvas source reads first, so a token saved here wins over the older
-# CANVAS_API_TOKEN / CANVAS_API_KEY spellings it also accepts.
-CANVAS_TOKEN_ENV = "CANVAS_TOKEN"
-CANVAS_TOKEN_ENV_NAMES = (CANVAS_TOKEN_ENV, "CANVAS_API_TOKEN", "CANVAS_API_KEY")
-
-
-def canvas_token_from_env() -> str | None:
-    for name in CANVAS_TOKEN_ENV_NAMES:
-        value = os.getenv(name)
-        if value:
-            return value
-    return None
 
 
 def _atomic_replace(path: Path, payload: bytes, *, backup: bool = False) -> None:
@@ -47,6 +36,29 @@ def _atomic_replace(path: Path, payload: bytes, *, backup: bool = False) -> None
     except Exception:
         temporary.unlink(missing_ok=True)
         raise
+
+
+def _restrict_to_owner(path: Path) -> None:
+    """Make a secrets file readable and writable by its owner only (POSIX)."""
+    if os.name == "posix":
+        os.chmod(path, 0o600)
+
+
+def _copy_owner_only(source: Path, target: Path) -> None:
+    """Copy a secrets file without the copy ever being readable by other users.
+
+    ``shutil.copy2`` creates the target under the process umask and only then copies the
+    mode, so for a moment the copy of the secrets is world-readable.
+    """
+    descriptor = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        _restrict_to_owner(target)  # O_CREAT's mode does not apply to an existing file
+        with os.fdopen(descriptor, "wb") as file, source.open("rb") as original:
+            descriptor = -1
+            shutil.copyfileobj(original, file)
+    finally:
+        if descriptor != -1:
+            os.close(descriptor)
 
 
 class ConfigurationService:
@@ -137,10 +149,14 @@ class ConfigurationService:
         re-reads .env when the file changes.
         """
         path = self.root_dir / ".env"
-        values = {key: value for key, value in dotenv_values(path).items() if value is not None}
-        values[name] = value
-        payload = "".join(f"{key}={_quote_env(item)}\n" for key, item in values.items())
-        _atomic_replace(path, payload.encode("utf-8"), backup=True)
+        if path.exists():
+            # An older .env may be readable by other users; close it before a secret lands.
+            _restrict_to_owner(path)
+            _copy_owner_only(path, path.with_suffix(".bak"))
+        else:
+            path.touch(mode=0o600)  # set_key would create it readable by other users
+        set_key(path, name, value)  # changes one line, so comments and other keys stay
+        _restrict_to_owner(path)  # whatever mode set_key's rewrite left behind
         os.environ[name] = value
 
     def save_oauth_client(self, payload: bytes) -> None:
@@ -203,13 +219,6 @@ class ConfigurationService:
         except Exception:
             temporary.unlink(missing_ok=True)
             raise
-
-
-def _quote_env(value: str) -> str:
-    if not value or any(character.isspace() or character in {"#", '"', "'"} for character in value):
-        escaped = value.replace("\\", "\\\\").replace('"', '\\"')
-        return f'"{escaped}"'
-    return value
 
 
 def _merge_mapping(target: Any, source: dict[str, Any]) -> None:

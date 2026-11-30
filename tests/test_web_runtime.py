@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
-from datetime import UTC, date, datetime, time
+from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
@@ -472,6 +473,179 @@ def test_scheduler_records_all_offline_occurrences_then_queues_grace_window(tmp_
         store.close()
 
 
+class _FailingRunQueue(_LocalRunQueue):
+    def create_preview(self, request, **kwargs):
+        if request.course_id == "gone":
+            raise ValueError("Unknown course 'gone'.")
+        return super().create_preview(request, **kwargs)
+
+
+def test_a_schedule_that_cannot_start_does_not_stop_the_others(tmp_path):
+    store = ControlStore(tmp_path / "control.sqlite3")
+    try:
+        due = datetime(2026, 8, 8, 12, 0, tzinfo=UTC)
+        schedules = {
+            course: store.create_schedule(
+                ScheduleCreate(
+                    name=course,
+                    course_id=course,
+                    weekdays=list(range(7)),
+                    local_time=time(12, 0),
+                    timezone="UTC",
+                    mode=ScheduleMode.PREVIEW,
+                    enabled=True,
+                ),
+                next_run_at=due,
+            )
+            for course in ("gone", "spanish")
+        }
+        queue = _FailingRunQueue(store)
+        manager = ScheduleManager(store, queue)  # type: ignore[arg-type]
+        manager.tick(datetime(2026, 8, 8, 12, 0, 30, tzinfo=UTC))
+
+        by_schedule = {item.schedule_id: item for item in store.list_schedule_occurrences()}
+        assert by_schedule[schedules["gone"].id].status == "failed"
+        assert "Unknown course" in by_schedule[schedules["gone"].id].details
+        assert by_schedule[schedules["spanish"].id].status == "queued"
+        assert len(queue.created) == 1
+        # The failed schedule moved on to its next date instead of retrying every tick.
+        assert store.get_schedule(schedules["gone"].id).next_run_at > due
+    finally:
+        store.close()
+
+
+def test_a_restart_fails_runs_it_left_active_and_keeps_the_rest(tmp_path):
+    config = _write_project(tmp_path)
+    seed = ControlStore(tmp_path / ".canvas-task-sync" / "control.sqlite3")
+    expected: dict[int, RunStatus] = {}
+    for left, after in (
+        (RunStatus.QUEUED, RunStatus.FAILED),
+        (RunStatus.RUNNING, RunStatus.FAILED),
+        (RunStatus.APPLYING, RunStatus.FAILED_PARTIAL),
+        (RunStatus.AWAITING_APPROVAL, RunStatus.AWAITING_APPROVAL),
+    ):
+        run_id = seed.create_run(
+            course_id="spanish",
+            trigger=RunTrigger.MANUAL,
+            requested_mode=RunMode.PREVIEW,
+        )
+        seed.update_run(run_id, status=left)
+        expected[run_id] = after
+    seed.close()
+
+    with TestClient(create_web_app(config)) as client:
+        for run_id, after in expected.items():
+            run = client.get(f"/api/v1/runs/{run_id}").json()
+            assert run["status"] == after.value
+            interrupted = after != RunStatus.AWAITING_APPROVAL
+            assert run["error_code"] == ("interrupted" if interrupted else None)
+        # Course deletion is no longer blocked by a run nothing is working on.
+        csrf = _csrf(client)
+        assert client.delete("/api/v1/courses/spanish", headers=csrf).status_code == 200
+
+
+def test_clearing_history_is_refused_while_a_run_is_active(tmp_path):
+    app = create_web_app(_write_project(tmp_path))
+    with TestClient(app) as client:
+        store = app.state.runtime.store
+        run_id = store.create_run(
+            course_id="spanish",
+            trigger=RunTrigger.MANUAL,
+            requested_mode=RunMode.PREVIEW,
+        )
+        store.update_run(run_id, status=RunStatus.RUNNING)
+        csrf = _csrf(client)
+
+        refused = client.delete("/api/v1/history", headers=csrf)
+        assert refused.status_code == 409
+        assert refused.json()["error"]["code"] == "run_active"
+        assert client.get(f"/api/v1/runs/{run_id}").status_code == 200
+
+        store.update_run(run_id, status=RunStatus.SUCCEEDED)
+        assert client.delete("/api/v1/history", headers=csrf).status_code == 204
+        assert client.get(f"/api/v1/runs/{run_id}").status_code == 404
+
+
+def test_clearing_history_waits_for_a_run_queued_mid_clear_and_keeps_it(tmp_path):
+    import sqlite3
+    import time as clock
+
+    from canvas_task_sync.control_store import ActiveRunError
+
+    path = tmp_path / "control.sqlite3"
+    store = ControlStore(path)
+    finished = store.create_run(
+        course_id="spanish", trigger=RunTrigger.MANUAL, requested_mode=RunMode.PREVIEW
+    )
+    store.update_run(finished, status=RunStatus.SUCCEEDED)
+
+    # Another process (the scheduler, or an apply from another tab) holds the write lock
+    # while it queues a run, just as the clear begins.
+    other = sqlite3.connect(path, isolation_level=None)
+    other.execute("BEGIN IMMEDIATE")
+    other.execute(
+        "INSERT INTO runs(operation_id, course_id, trigger, requested_mode, status, stage,"
+        " created_at) SELECT 'queued-elsewhere', course_id, trigger, requested_mode,"
+        " 'queued', stage, created_at FROM runs WHERE id = ?",
+        (finished,),
+    )
+    outcome: list[object] = []
+
+    def clear() -> None:
+        try:
+            store.clear_history()
+            outcome.append("cleared")
+        except ActiveRunError as error:
+            outcome.append(error)
+
+    worker = threading.Thread(target=clear)
+    worker.start()
+    clock.sleep(0.3)
+    other.execute("COMMIT")
+    other.close()
+    worker.join(timeout=10)
+
+    assert len(outcome) == 1 and isinstance(outcome[0], ActiveRunError)
+    statuses = {run.status for run in store.list_runs(limit=10)}
+    assert statuses == {RunStatus.SUCCEEDED, RunStatus.QUEUED}
+    store.close()
+
+
+def test_pruning_history_never_deletes_an_active_run(tmp_path):
+    store = ControlStore(tmp_path / "control.sqlite3")
+    old = datetime(2020, 1, 1, tzinfo=UTC).isoformat()
+    ids = {}
+    for status in (RunStatus.APPLYING, RunStatus.QUEUED, RunStatus.SUCCEEDED):
+        run_id = store.create_run(
+            course_id="spanish", trigger=RunTrigger.MANUAL, requested_mode=RunMode.PREVIEW
+        )
+        store.update_run(run_id, status=status)
+        store.connection.execute("UPDATE runs SET created_at = ? WHERE id = ?", (old, run_id))
+        ids[status] = run_id
+    store.connection.commit()
+
+    assert store.prune_history(retention_days=1) == 1
+    remaining = {run.id for run in store.list_runs(limit=10)}
+    assert remaining == {ids[RunStatus.APPLYING], ids[RunStatus.QUEUED]}
+    store.close()
+
+
+@pytest.mark.parametrize(
+    ("dev_mode", "status", "cors_origin"),
+    [("", 403, None), ("1", 204, "http://127.0.0.1:5173")],
+)
+def test_the_vite_dev_origin_is_trusted_only_in_dev_mode(
+    tmp_path, monkeypatch, dev_mode, status, cors_origin
+):
+    monkeypatch.setenv("CANVAS_TASK_SYNC_DEV", dev_mode)
+    origin = "http://127.0.0.1:5173"
+    with TestClient(create_web_app(_write_project(tmp_path))) as client:
+        read = client.get("/api/v1/bootstrap", headers={"origin": origin})
+        sent = client.delete("/api/v1/history", headers={**_csrf(client), "origin": origin})
+    assert read.headers.get("access-control-allow-origin") == cors_origin
+    assert sent.status_code == status
+
+
 def test_configuration_updates_preserve_comments_and_create_backup(tmp_path):
     config = _write_project(tmp_path)
     service = ConfigurationService(config)
@@ -687,6 +861,208 @@ def test_the_canvas_token_check_sends_it_only_to_the_canvas_origin(tmp_path, mon
     assert url == "https://canvas.example/api/v1/users/self"
     assert kwargs["headers"] == {"Authorization": "Bearer 1234~secret-token"}
     assert kwargs["allow_redirects"] is False
+
+
+def test_the_canvas_token_check_uses_the_address_sync_uses(tmp_path, monkeypatch):
+    import requests
+
+    from canvas_task_sync.configuration import load_settings
+    from canvas_task_sync.health import canvas_token_health_check
+
+    monkeypatch.setenv("CANVAS_BASE_URL", "https://env.example")
+    monkeypatch.setenv("CANVAS_TOKEN", "1234~secret-token")
+    urls: list[str] = []
+
+    class Answer:
+        status_code = 200
+
+    def fake_get(url, **kwargs):
+        urls.append(url)
+        return Answer()
+
+    monkeypatch.setattr(requests, "get", fake_get)
+    settings = load_settings(_write_project(tmp_path))
+    course = settings.courses["spanish"]
+    for update in (
+        {},  # no course address: .env's
+        {"canvas_base_url": "https://course.example"},  # sync ignores it without a course ID
+        {"canvas_base_url": "https://course.example", "canvas_course_id": "12345"},
+    ):
+        settings.courses["spanish"] = course.model_copy(update=update)
+        canvas_token_health_check(settings)
+    assert urls == [
+        "https://env.example/api/v1/users/self",
+        "https://env.example/api/v1/users/self",
+        "https://course.example/api/v1/users/self",
+    ]
+
+
+def test_a_canvas_redirect_tells_you_to_check_the_address(tmp_path, monkeypatch):
+    import requests
+
+    from canvas_task_sync.configuration import load_settings
+    from canvas_task_sync.health import canvas_token_health_check
+
+    monkeypatch.setenv("CANVAS_BASE_URL", "http://canvas.example")
+    monkeypatch.setenv("CANVAS_TOKEN", "1234~secret-token")
+
+    class Answer:
+        status_code = 301
+
+    monkeypatch.setattr(requests, "get", lambda url, **kwargs: Answer())
+    check = canvas_token_health_check(load_settings(_write_project(tmp_path)))
+
+    assert check.state == HealthState.ERROR
+    assert "CANVAS_BASE_URL" in check.summary
+
+
+def test_the_canvas_token_check_never_prefers_a_disabled_courses_address(tmp_path, monkeypatch):
+    import requests
+
+    from canvas_task_sync.configuration import load_settings
+    from canvas_task_sync.health import canvas_token_health_check
+
+    monkeypatch.setenv("CANVAS_TOKEN", "1234~secret-token")
+    urls: list[str] = []
+
+    class Answer:
+        status_code = 200
+
+    def fake_get(url, **kwargs):
+        urls.append(url)
+        return Answer()
+
+    monkeypatch.setattr(requests, "get", fake_get)
+    settings = load_settings(_write_project(tmp_path))
+    spanish = settings.courses["spanish"]
+    # The enabled course relies on .env; an old, disabled one points at another Canvas site.
+    settings.courses["spanish"] = spanish.model_copy(update={"canvas_course_id": "12345"})
+    settings.courses["old"] = spanish.model_copy(
+        update={
+            "enabled": False,
+            "canvas_course_id": "999",
+            "canvas_base_url": "https://old-district.example",
+        }
+    )
+
+    monkeypatch.setenv("CANVAS_BASE_URL", "https://env.example")
+    canvas_token_health_check(settings)
+    assert urls == ["https://env.example/api/v1/users/self"]
+
+    # With nothing else set, the disabled course's address is the only one left.
+    monkeypatch.setenv("CANVAS_BASE_URL", "")
+    canvas_token_health_check(settings)
+    assert urls[-1] == "https://old-district.example/api/v1/users/self"
+
+
+def test_a_canvas_redirect_names_the_course_address_it_came_from(tmp_path, monkeypatch):
+    import requests
+
+    from canvas_task_sync.configuration import load_settings
+    from canvas_task_sync.health import canvas_token_health_check
+
+    monkeypatch.setenv("CANVAS_BASE_URL", "")
+    monkeypatch.setenv("CANVAS_TOKEN", "1234~secret-token")
+
+    class Answer:
+        status_code = 302
+
+    monkeypatch.setattr(requests, "get", lambda url, **kwargs: Answer())
+    settings = load_settings(_write_project(tmp_path))
+    settings.courses["spanish"] = settings.courses["spanish"].model_copy(
+        update={"canvas_course_id": "12345", "canvas_base_url": "http://course.example"}
+    )
+    check = canvas_token_health_check(settings)
+
+    assert check.state == HealthState.ERROR
+    assert "canvas_base_url for course 'spanish'" in check.summary
+    assert "CANVAS_BASE_URL" not in check.summary
+
+
+def test_the_canvas_token_is_read_from_the_first_name_that_is_set(monkeypatch):
+    from canvas_task_sync.configuration import canvas_token_from_env
+
+    monkeypatch.setenv("CANVAS_TOKEN", "")
+    monkeypatch.setenv("CANVAS_API_TOKEN", "second")
+    monkeypatch.setenv("CANVAS_API_KEY", "third")
+    assert canvas_token_from_env() == "second"
+    monkeypatch.setenv("CANVAS_TOKEN", "first")
+    assert canvas_token_from_env() == "first"
+
+
+def test_saving_a_secret_keeps_env_comments_and_stays_owner_only(tmp_path, monkeypatch):
+    import os
+
+    from dotenv import dotenv_values
+
+    monkeypatch.setenv("CANVAS_TOKEN", "restored-after-the-test")
+    service = ConfigurationService(_write_project(tmp_path))
+    env = tmp_path / ".env"
+    env.write_text("# Canvas notes\n\nCANVAS_BASE_URL=https://canvas.example\nCANVAS_TOKEN=old\n")
+    env.chmod(0o600)
+
+    service.save_canvas_token("1234~new-token-value")
+
+    assert env.read_text().startswith("# Canvas notes\n\nCANVAS_BASE_URL=https://canvas.example\n")
+    assert dotenv_values(env)["CANVAS_TOKEN"] == "1234~new-token-value"
+    assert (tmp_path / ".env.bak").read_text().endswith("CANVAS_TOKEN=old\n")
+    env.unlink()
+    service.save_canvas_token("1234~another-token-value")  # a missing .env is created too
+    assert dotenv_values(env) == {"CANVAS_TOKEN": "1234~another-token-value"}
+    if os.name != "nt":  # Windows has no owner-only mode bits
+        assert env.stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.skipif(os.name != "posix", reason="Windows has no owner-only mode bits")
+def test_saving_a_secret_closes_a_world_readable_env_and_its_backup(tmp_path, monkeypatch):
+    from dotenv import dotenv_values
+
+    monkeypatch.setenv("CANVAS_TOKEN", "restored-after-the-test")
+    monkeypatch.setenv("GEMINI_API_KEY", "restored-after-the-test")
+    service = ConfigurationService(_write_project(tmp_path))
+    env = tmp_path / ".env"
+    backup = tmp_path / ".env.bak"
+    env.write_text("CANVAS_TOKEN=old\n")
+    env.chmod(0o644)
+    backup.write_text("stale\n")
+    backup.chmod(0o644)
+
+    service.save_canvas_token("1234~new-token-value")
+    assert dotenv_values(env)["CANVAS_TOKEN"] == "1234~new-token-value"
+    assert env.stat().st_mode & 0o777 == 0o600
+    assert backup.read_text() == "CANVAS_TOKEN=old\n"
+    assert backup.stat().st_mode & 0o777 == 0o600
+
+    # A fresh backup is owner-only from the moment it exists, whatever the umask.
+    backup.unlink()
+    previous = os.umask(0o022)
+    try:
+        service.save_gemini_key("AIza-new-key")
+    finally:
+        os.umask(previous)
+    assert env.stat().st_mode & 0o777 == 0o600
+    assert backup.stat().st_mode & 0o777 == 0o600
+
+
+def test_course_flags_written_the_old_yaml_way_still_load(tmp_path):
+    from canvas_task_sync.configuration import load_settings
+
+    config = _write_project(tmp_path)
+    config.write_text(config.read_text().replace("enabled: true", "enabled: no"))
+
+    assert load_settings(config).course("spanish").enabled is False
+
+
+def test_a_value_that_looks_like_scientific_notation_stays_text(tmp_path):
+    from canvas_task_sync.configuration import load_settings
+
+    config = _write_project(tmp_path)
+    text = config.read_text().replace("prefix: SPANISH", "prefix: 12E3")
+    config.write_text(text.replace("page_id: slide-1", "page_id: 1e5"))
+
+    course = load_settings(config).course("spanish")
+    assert course.prefix == "12E3"
+    assert course.source.page_id == "1e5"
 
 
 def test_run_event_stream_replays_after_last_event_id(tmp_path):
@@ -927,3 +1303,164 @@ def test_agent_sign_in_test_asks_the_agent_without_starting_a_turn(tmp_path, mon
     assert response.json()["check"]["state"] == "healthy"
     assert response.json()["check"]["summary"] == "Signed in · Claude Max"
     assert asked == ["claude"]
+
+
+def _daily_schedule(store: ControlStore, *, course_id: str, next_run_at: datetime):
+    return store.create_schedule(
+        ScheduleCreate(
+            name=course_id,
+            course_id=course_id,
+            weekdays=list(range(7)),
+            local_time=time(12, 0),
+            timezone="UTC",
+            mode=ScheduleMode.PREVIEW,
+            enabled=True,
+        ),
+        next_run_at=next_run_at,
+    )
+
+
+def test_a_schedule_deleted_mid_tick_is_skipped_and_the_others_still_run(tmp_path):
+    store = ControlStore(tmp_path / "control.sqlite3")
+    try:
+        due = datetime(2026, 8, 8, 12, 0, tzinfo=UTC)
+        doomed = _daily_schedule(store, course_id="physics", next_run_at=due)
+        kept = _daily_schedule(store, course_id="spanish", next_run_at=due)
+
+        class DeletesFirst(_LocalRunQueue):
+            def create_preview(self, request, **kwargs):
+                # The person deletes the schedule while its run is being created.
+                if request.course_id == "physics":
+                    store.delete_schedule(doomed.id)
+                return super().create_preview(request, **kwargs)
+
+        queue = DeletesFirst(store)
+        cancelled: list[int] = []
+        queue.cancel = cancelled.append  # type: ignore[attr-defined]
+        manager = ScheduleManager(store, queue)  # type: ignore[arg-type]
+        manager.tick(datetime(2026, 8, 8, 12, 0, 30, tzinfo=UTC))
+
+        occurrences = store.list_schedule_occurrences()
+        assert [item.schedule_id for item in occurrences] == [kept.id]
+        assert store.get_schedule(doomed.id) is None
+        # The run made for the deleted schedule is cancelled, the other one is kept.
+        assert cancelled == [queue.created[0]]
+        assert len(queue.created) == 2
+    finally:
+        store.close()
+
+
+def test_a_schedule_disabled_or_moved_mid_tick_keeps_the_persons_change(tmp_path):
+    store = ControlStore(tmp_path / "control.sqlite3")
+    try:
+        due = datetime(2026, 8, 8, 12, 0, tzinfo=UTC)
+        moved_to = datetime(2026, 8, 20, 12, 0, tzinfo=UTC)
+        schedule = _daily_schedule(store, course_id="spanish", next_run_at=due)
+        stale = store.due_schedules(datetime(2026, 8, 11, 12, 0, 30, tzinfo=UTC))
+        # The person moves the schedule after the tick read it.
+        store.advance_schedule(schedule.id, next_run_at=moved_to, last_run_at=None, last_result="")
+
+        class StaleStore:
+            def __getattr__(self, name):
+                return getattr(store, name)
+
+            def due_schedules(self, _now):
+                return stale
+
+        queue = _LocalRunQueue(store)
+        manager = ScheduleManager(StaleStore(), queue)  # type: ignore[arg-type]
+        manager.tick(datetime(2026, 8, 11, 12, 0, 30, tzinfo=UTC))
+
+        assert queue.created == []
+        assert store.list_schedule_occurrences() == []
+        assert store.get_schedule(schedule.id).next_run_at == moved_to
+    finally:
+        store.close()
+
+
+def test_the_schedule_loop_keeps_running_after_a_tick_fails(tmp_path, monkeypatch):
+    import asyncio
+    import sqlite3
+
+    store = ControlStore(tmp_path / "control.sqlite3")
+    try:
+        manager = ScheduleManager(store, _LocalRunQueue(store))  # type: ignore[arg-type]
+        ticks: list[int] = []
+
+        def flaky_tick(_now):
+            ticks.append(1)
+            if len(ticks) == 1:
+                raise sqlite3.OperationalError("database is locked")
+            manager._stop.set()
+
+        manager.tick = flaky_tick  # type: ignore[method-assign]
+        original_wait_for = asyncio.wait_for
+
+        async def short_wait(awaitable, timeout):
+            return await original_wait_for(awaitable, timeout=0.01)
+
+        monkeypatch.setattr("canvas_task_sync.run_manager.asyncio.wait_for", short_wait)
+        asyncio.run(manager._loop())
+
+        assert len(ticks) == 2
+    finally:
+        store.close()
+
+
+def test_a_restart_marks_an_interrupted_scheduled_apply_as_failed_partial(tmp_path):
+    config = _write_project(tmp_path)
+    seed = ControlStore(tmp_path / ".canvas-task-sync" / "control.sqlite3")
+    # In the future, so the scheduler that starts with the app leaves it alone.
+    due = datetime.now(UTC).replace(microsecond=0) + timedelta(days=30)
+    schedule = _daily_schedule(seed, course_id="spanish", next_run_at=due)
+    run_id = seed.create_run(
+        course_id="spanish",
+        trigger=RunTrigger.SCHEDULE,
+        requested_mode=RunMode.AUTO_APPLY,
+        schedule_id=schedule.id,
+    )
+    seed.record_schedule_occurrence(
+        schedule_id=schedule.id, scheduled_for=due, status="queued", run_id=run_id
+    )
+    seed.update_run(run_id, status=RunStatus.APPLYING)
+    seed.close()
+
+    with TestClient(create_web_app(config)) as client:
+        assert client.get(f"/api/v1/runs/{run_id}").json()["status"] == "failed_partial"
+
+    store = ControlStore(tmp_path / ".canvas-task-sync" / "control.sqlite3")
+    try:
+        assert [item.status for item in store.list_schedule_occurrences()] == ["failed_partial"]
+        assert store.get_schedule(schedule.id).last_result == "failed_partial"
+    finally:
+        store.close()
+
+
+def test_a_restart_recovers_every_interrupted_run_and_a_second_start_fails_none(tmp_path):
+    import asyncio
+
+    from canvas_task_sync.run_manager import RunManager
+
+    app = create_web_app(_write_project(tmp_path))
+    with TestClient(app):
+        runtime = app.state.runtime
+        store = runtime.store
+        stranded = []
+        for _ in range(1205):
+            run_id = store.create_run(
+                course_id="spanish", trigger=RunTrigger.MANUAL, requested_mode=RunMode.PREVIEW
+            )
+            stranded.append(run_id)
+        store.connection.execute(
+            "UPDATE runs SET status = ? WHERE id >= ?", (RunStatus.QUEUED.value, stranded[0])
+        )
+        store.connection.commit()
+
+        manager: RunManager = runtime.runs
+        # Workers already run, so a second start must leave active runs alone.
+        asyncio.run(manager.start())
+        assert store.get_run(stranded[-1]).status == RunStatus.QUEUED
+
+        manager._fail_interrupted_runs()
+        assert store.list_runs(limit=5000, statuses=[RunStatus.QUEUED]) == []
+        assert store.get_run(stranded[0]).status == RunStatus.FAILED

@@ -135,6 +135,19 @@ def _loads(value: str | None, fallback: Any) -> Any:
         return fallback
 
 
+# Runs that are still writing progress. Deleting one under its worker fails the worker's
+# next event on a foreign key, so history clearing and pruning leave these alone.
+ACTIVE_RUN_STATUSES = frozenset({RunStatus.QUEUED, RunStatus.RUNNING, RunStatus.APPLYING})
+
+
+class ActiveRunError(RuntimeError):
+    """History cannot be cleared while a run is queued, running or applying."""
+
+
+def _active_status_values() -> tuple[str, ...]:
+    return tuple(sorted(status.value for status in ACTIVE_RUN_STATUSES))
+
+
 class ControlStore:
     def __init__(self, path: Path) -> None:
         self.path = path
@@ -641,6 +654,19 @@ class ControlStore:
             ).fetchall()
         return [self._schedule_from_row(row) for row in rows]
 
+    def schedule_still_due(self, schedule_id: int, scheduled_for: datetime) -> bool:
+        """Whether the schedule still exists, is enabled and still waits on this date.
+
+        The scheduler reads due schedules once per tick; someone can delete, disable or
+        move a schedule while that tick runs, and the tick must not act on the old copy.
+        """
+        with self._lock:
+            row = self.connection.execute(
+                "SELECT 1 FROM schedules WHERE id = ? AND enabled = 1 AND next_run_at = ?",
+                (schedule_id, _iso(scheduled_for)),
+            ).fetchone()
+        return row is not None
+
     def advance_schedule(
         self,
         schedule_id: int,
@@ -648,23 +674,32 @@ class ControlStore:
         next_run_at: datetime | None,
         last_run_at: datetime | None,
         last_result: str,
-    ) -> None:
+        expected_next_run_at: datetime | None = None,
+    ) -> bool:
+        """Move a schedule on; with ``expected_next_run_at``, only if nobody changed it.
+
+        Returns whether a row was updated, so a scheduler that lost a race with an edit
+        or a delete can stop instead of overwriting the user's change.
+        """
+        sql = """
+            UPDATE schedules
+               SET next_run_at = ?, last_run_at = ?, last_result = ?, updated_at = ?
+             WHERE id = ?
+        """
+        parameters: list[Any] = [
+            _iso(next_run_at),
+            _iso(last_run_at),
+            last_result,
+            _iso(utc_now()),
+            schedule_id,
+        ]
+        if expected_next_run_at is not None:
+            sql += " AND enabled = 1 AND next_run_at = ?"
+            parameters.append(_iso(expected_next_run_at))
         with self._lock:
-            self.connection.execute(
-                """
-                UPDATE schedules
-                   SET next_run_at = ?, last_run_at = ?, last_result = ?, updated_at = ?
-                 WHERE id = ?
-                """,
-                (
-                    _iso(next_run_at),
-                    _iso(last_run_at),
-                    last_result,
-                    _iso(utc_now()),
-                    schedule_id,
-                ),
-            )
+            cursor = self.connection.execute(sql, parameters)
             self.connection.commit()
+        return bool(cursor.rowcount)
 
     def record_schedule_occurrence(
         self,
@@ -674,14 +709,19 @@ class ControlStore:
         status: str,
         run_id: int | None = None,
         details: str = "",
-    ) -> ScheduleOccurrence:
+    ) -> ScheduleOccurrence | None:
+        """Record one occurrence; ``None`` when the schedule was deleted meanwhile."""
         created_at = utc_now()
         with self._lock:
+            # INSERT ... SELECT ... WHERE EXISTS skips a schedule deleted since the tick
+            # read it, where a plain INSERT would fail its foreign key.
             cursor = self.connection.execute(
                 """
                 INSERT OR IGNORE INTO schedule_occurrences(
                     schedule_id, scheduled_for, status, run_id, details, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?)
+                )
+                SELECT ?, ?, ?, ?, ?, ?
+                 WHERE EXISTS (SELECT 1 FROM schedules WHERE id = ?)
                 """,
                 (
                     schedule_id,
@@ -690,6 +730,7 @@ class ControlStore:
                     run_id,
                     details,
                     _iso(created_at),
+                    schedule_id,
                 ),
             )
             if cursor.rowcount:
@@ -702,6 +743,9 @@ class ControlStore:
                     """,
                     (schedule_id, _iso(scheduled_for)),
                 ).fetchone()
+                if row is None:
+                    self.connection.commit()
+                    return None
                 occurrence_id = int(row["id"])
             self.connection.commit()
         return ScheduleOccurrence(
@@ -788,19 +832,54 @@ class ControlStore:
             self.connection.commit()
 
     def clear_history(self) -> None:
+        """Delete all run history, unless a run is active.
+
+        The check and the deletes share one write transaction, so a run that another
+        process or tab queues in between waits on the lock instead of being deleted.
+
+        Raises ActiveRunError if a run is queued, running or applying.
+        """
+        active = _active_status_values()
+        placeholders = ", ".join("?" for _ in active)
         with self._lock:
-            self.connection.execute("DELETE FROM run_events")
-            self.connection.execute("DELETE FROM schedule_occurrences")
-            self.connection.execute("DELETE FROM runs")
+            if self.connection.in_transaction:
+                self.connection.commit()
+            self.connection.execute("BEGIN IMMEDIATE")
+            try:
+                row = self.connection.execute(
+                    f"SELECT 1 FROM runs WHERE status IN ({placeholders}) LIMIT 1", active
+                ).fetchone()
+                if row is not None:
+                    raise ActiveRunError("A run is in progress.")
+                self.connection.execute("DELETE FROM run_events")
+                self.connection.execute("DELETE FROM schedule_occurrences")
+                self.connection.execute("DELETE FROM runs")
+            except BaseException:
+                self.connection.rollback()
+                raise
             self.connection.commit()
 
     def prune_history(self, *, retention_days: int | None = None) -> int:
+        """Delete history older than the retention window, never touching an active run."""
         days = retention_days or int(self.get_setting("history_retention_days", 90))
         cutoff = _iso(utc_now() - timedelta(days=days))
+        active = _active_status_values()
+        placeholders = ", ".join("?" for _ in active)
         with self._lock:
-            cursor = self.connection.execute("DELETE FROM runs WHERE created_at < ?", (cutoff,))
+            cursor = self.connection.execute(
+                f"DELETE FROM runs WHERE created_at < ? AND status NOT IN ({placeholders})",
+                (cutoff, *active),
+            )
             self.connection.execute(
-                "DELETE FROM schedule_occurrences WHERE created_at < ?", (cutoff,)
+                f"""
+                DELETE FROM schedule_occurrences
+                WHERE created_at < ?
+                  AND (
+                    run_id IS NULL
+                    OR run_id NOT IN (SELECT id FROM runs WHERE status IN ({placeholders}))
+                  )
+                """,
+                (cutoff, *active),
             )
             self.connection.commit()
             return cursor.rowcount
