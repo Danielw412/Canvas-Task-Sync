@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import threading
+from contextlib import closing
 from datetime import UTC, date, datetime, time
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -30,6 +31,7 @@ from canvas_task_sync.run_executor import (
     _review_attention_count,
 )
 from canvas_task_sync.run_manager import (
+    RunManager,
     ScheduleManager,
     next_schedule_occurrence,
 )
@@ -292,12 +294,14 @@ class _FakePreviewService:
     def __init__(self, settings: ProjectSettings, prepared: PreparedPlan) -> None:
         self.settings = settings
         self.prepared = prepared
+        self.applied: list[tuple[PreparedPlan, bool]] = []
 
     def prepare(self, **_kwargs) -> PreparedPlan:
         return self.prepared
 
     def apply(self, prepared: PreparedPlan, *, progress, safe_subset: bool) -> AppliedPlanResult:
-        del prepared, progress, safe_subset
+        del progress
+        self.applied.append((prepared, safe_subset))
         return AppliedPlanResult(applied_counts={}, completed_action_indexes=[])
 
 
@@ -339,7 +343,7 @@ def _run_auto_apply(tmp_path: Path, course, actions: list[SyncAction]):
             trigger=RunTrigger.MANUAL,
             requested_mode=RunMode.AUTO_APPLY,
         )
-        executor._execute_preview(run_id, StoreProgressSink(store, run_id, threading.Condition()))
+        executor.execute(run_id)
         return store.get_run(run_id)
     finally:
         store.close()
@@ -396,6 +400,49 @@ def test_auto_apply_needs_review_when_remote_state_conflicts(tmp_path, spanish_c
 
     assert run.status == RunStatus.REVIEW_NEEDED
     assert run.counts["conflict"] == 1
+
+
+@pytest.mark.parametrize("outcome", ["apply", "cancel", "rebase"])
+def test_approved_preview_keeps_its_snapshot_until_the_run_finishes(
+    tmp_path, spanish_course, outcome
+):
+    config_path = _write_project(tmp_path)
+    settings = ConfigurationService(config_path).load()
+    prepared = _prepared_plan(spanish_course, [])
+    service = _FakePreviewService(settings, prepared)
+    path = tmp_path / "control.sqlite3"
+
+    with closing(ControlStore(path)) as web, closing(ControlStore(path)) as worker:
+        manager = RunManager(web, settings, config_path=config_path)
+        executor = RunExecutor(worker, service)
+        run_id = web.create_run(
+            course_id="spanish",
+            trigger=RunTrigger.MANUAL,
+            requested_mode=RunMode.PREVIEW,
+            test_rebase_week=date(2026, 9, 7) if outcome == "rebase" else None,
+        )
+        executor.execute(run_id)
+        assert web.get_run_state(run_id).status == RunStatus.AWAITING_APPROVAL
+        if outcome == "rebase":
+            assert web.get_run(run_id).plan == prepared.plan
+            assert web.prepared_json(run_id) is None
+            with pytest.raises(ValueError, match="rebased diagnostic preview"):
+                manager.queue_apply(run_id, plan_hash=prepared.plan_hash)
+            return
+        assert web.prepared_json(run_id) == prepared.model_dump_json()
+
+        manager.queue_apply(run_id, plan_hash=prepared.plan_hash)
+        assert worker.get_run_state(run_id).status == RunStatus.QUEUED
+        assert worker.prepared_json(run_id) == prepared.model_dump_json()
+        if outcome == "cancel":
+            assert manager.cancel(run_id)
+        executor.execute(run_id)
+
+        run = web.get_run(run_id)
+        assert run.status == (RunStatus.CANCELLED if outcome == "cancel" else RunStatus.SUCCEEDED)
+        assert run.plan == prepared.plan
+        assert web.prepared_json(run_id) is None
+        assert service.applied == ([(prepared, False)] if outcome == "apply" else [])
 
 
 def test_next_occurrence_normalizes_spring_dst_gap_and_uses_first_fall_fold():
@@ -729,6 +776,147 @@ def test_run_event_stream_replays_after_last_event_id(tmp_path):
         assert "id: 2" in response.text
         assert "event: stage_completed" in response.text
         assert "id: 1" not in response.text
+        # A finished run ends with an explicit completion, not a bare close the browser
+        # would treat as a dropped connection and reconnect to every second.
+        assert response.text.count("event: complete") == 1
+        complete = response.text.split("event: complete", 1)[1]
+        assert '"run_id": ' + str(run_id) in complete
+        assert '"status": "succeeded"' in complete
+        assert "id: 2" in complete
+
+        reconnect = client.get(
+            f"/api/v1/runs/{run_id}/events",
+            headers={"Last-Event-ID": "2"},
+        )
+        assert reconnect.status_code == 200
+        assert "event: stage_completed" not in reconnect.text
+        assert reconnect.text.count("event: complete") == 1
+        assert "id: 2" in reconnect.text
+
+
+def test_overview_reads_the_connection_files_once(tmp_path, monkeypatch):
+    from canvas_task_sync import web_app
+
+    calls: list[object] = []
+    real_connection_status = web_app.connection_status
+
+    def counting(*args, **kwargs):
+        calls.append(args)
+        return real_connection_status(*args, **kwargs)
+
+    monkeypatch.setattr(web_app, "connection_status", counting)
+    app = create_web_app(_write_project(tmp_path))
+    with TestClient(app) as client:
+        response = client.get("/api/v1/overview")
+
+    assert response.status_code == 200, response.text
+    assert [course["id"] for course in response.json()["courses"]] == ["spanish"]
+    assert len(calls) == 1
+
+
+def test_health_checks_read_each_task_list_once_and_keep_course_order(tmp_path, monkeypatch):
+    from canvas_task_sync import health
+    from canvas_task_sync.models import RemoteTask
+
+    config = tmp_path / "config" / "courses.yaml"
+    config.parent.mkdir(parents=True)
+    course_yaml = "".join(
+        f"""  {course_id}:
+    enabled: true
+    name: Course {course_id}
+    prefix: {course_id.upper()}
+    task_list: School
+    assessment_task_list: Tests
+    timezone: America/New_York
+    meeting_days: [mon, tue, wed, thu, fri]
+    source:
+      type: google_slides
+      url: https://docs.google.com/presentation/d/{course_id}/edit
+      page_id: slide-1
+"""
+        for course_id in ("alpha", "bravo", "charlie", "delta", "echo", "foxtrot")
+    )
+    config.write_text(
+        "version: 1\nstate_path: .canvas-task-sync/state.sqlite3\ngemini_model: m\n"
+        f"courses:\n{course_yaml}",
+        encoding="utf-8",
+    )
+    settings = ConfigurationService(config).load()
+
+    lock = threading.Lock()
+    in_flight = 0
+    peak = 0
+    both_running = threading.Barrier(2, timeout=5)
+    resolved: list[str] = []
+    listed: list[str] = []
+
+    class FakeTasksClient:
+        def __init__(self, _credentials) -> None:
+            self.thread = threading.get_ident()
+
+        def resolve_task_list(self, title: str) -> tuple[str, str]:
+            assert threading.get_ident() == self.thread
+            resolved.append(title)
+            return f"id-{title}", title
+
+        def list_tasks(self, tasklist_id: str) -> list[RemoteTask]:
+            assert threading.get_ident() == self.thread
+            listed.append(tasklist_id)
+            return [RemoteTask(id="t1", title="Task")]
+
+    class FakeCapture:
+        source_type = "google_slides"
+        resource_id = "deck"
+        page_id = "slide-1"
+        blocks = [object(), object()]
+
+    class FakeAdapter:
+        def __init__(self, course) -> None:
+            self.course = course
+
+        def capture(self, *, include_image: bool):
+            nonlocal in_flight, peak
+            with lock:
+                in_flight += 1
+                peak = max(peak, in_flight)
+            try:
+                if self.course.name == "Course alpha":
+                    both_running.wait()  # proves the checks overlap
+                if self.course.name == "Course bravo":
+                    both_running.wait()
+                    raise RuntimeError("Canvas page unavailable")
+                return FakeCapture()
+            finally:
+                with lock:
+                    in_flight -= 1
+
+    monkeypatch.setattr(health, "load_google_credentials", lambda *_a, **_k: object())
+    def adapter_factory(course, *_args, **_kwargs):
+        return FakeAdapter(course)
+
+    monkeypatch.setattr(health, "_pipeline", lambda: (FakeTasksClient, adapter_factory))
+    monkeypatch.setattr(health, "gemini_health_check", lambda *_a, **_k: health.HealthCheck(
+        key="gemini_api", label="Gemini API", state=HealthState.HEALTHY, summary="ok"
+    ))
+
+    checks = health.run_health_checks(settings)
+
+    course_ids = ["alpha", "bravo", "charlie", "delta", "echo", "foxtrot"]
+    assert [check.key for check in checks] == [
+        "gemini_api",
+        "google_authorization",
+        *[key for course_id in course_ids for key in (f"source:{course_id}", f"tasks:{course_id}")],
+    ]
+    assert sorted(resolved) == ["School", "Tests"]
+    assert sorted(listed) == ["id-School", "id-Tests"]
+    assert 2 <= peak <= health.MAX_PARALLEL_SOURCE_CHECKS
+    by_key = {check.key: check for check in checks}
+    assert by_key["source:bravo"].state == HealthState.ERROR
+    assert by_key["source:alpha"].state == HealthState.HEALTHY
+    assert by_key["tasks:echo"].details["task_lists"] == [
+        {"title": "School", "task_count": 1},
+        {"title": "Tests", "task_count": 1},
+    ]
 
 
 def test_manual_web_runs_default_to_auto_apply_and_share_all_operation_id(tmp_path):
@@ -860,7 +1048,12 @@ def test_extraction_agent_settings_round_trip_through_the_api(tmp_path):
     app = create_web_app(config)
     with TestClient(app) as client:
         initial = client.get("/api/v1/settings/extraction-agent").json()
-        assert initial["settings"] == {"provider": "gemini", "model": None, "effort": "medium"}
+        assert initial["settings"] == {
+            "provider": "gemini",
+            "model": None,
+            "effort": "medium",
+            "verification_effort": None,
+        }
         providers = {item["id"]: item for item in initial["providers"]}
         assert [model["id"] for model in providers["claude"]["models"]] == [
             "claude-sonnet-5-5",

@@ -26,8 +26,12 @@
   "content_scripts": [
     {
       "matches": [
-        "http://127.0.0.1/*",
-        "http://localhost/*"
+        "http://127.0.0.1:8790/*",
+        "http://127.0.0.1:8890/*",
+        "http://127.0.0.1:8891/*",
+        "http://localhost:8790/*",
+        "http://localhost:8890/*",
+        "http://localhost:8891/*"
       ],
       "js": ["local-bridge.js"],
       "run_at": "document_idle"

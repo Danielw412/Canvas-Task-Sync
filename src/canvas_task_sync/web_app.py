@@ -82,6 +82,7 @@ from canvas_task_sync.web_models import (
     BrowserResourceRead,
     CanvasTokenUpdate,
     CaptureFailure,
+    ConnectionStatus,
     CourseSave,
     CourseView,
     DiagnosticsResponse,
@@ -128,7 +129,11 @@ class WebRuntime:
         # this one stays a web server. TrackedTaskReader and ManualTaskService already
         # default to the same credential loader and Tasks client the pipeline uses.
         self.tracked_tasks = TrackedTaskReader(self.settings)
-        self.manual_tasks = ManualTaskService(self.settings)
+        # Every manual write drops the reader's shared snapshot of Google Tasks, so the
+        # task a POST/PUT returns, and the next list, reflect it.
+        self.manual_tasks = ManualTaskService(
+            self.settings, on_write=self.tracked_tasks.invalidate
+        )
         self.runs = RunManager(
             self.store,
             self.settings,
@@ -395,7 +400,9 @@ def create_web_app(
     @api.get("/overview", response_model=OverviewResponse)
     def overview(request: Request, course_id: str | None = None) -> OverviewResponse:
         runtime = _runtime(request)
-        courses = _course_views(runtime)
+        # Reads .env, credentials.json, and token.json: once per request is enough.
+        connections = connection_status(runtime.settings, port=runtime.port)
+        courses = _course_views(runtime, connections)
         selected = (
             course_id
             if course_id in runtime.settings.courses
@@ -420,7 +427,7 @@ def create_web_app(
         return OverviewResponse(
             selected_course_id=selected,
             courses=courses,
-            connections=connection_status(runtime.settings, port=runtime.port),
+            connections=connections,
             latest_run=latest,
             recent_runs=recent,
             next_schedule=next_schedule,
@@ -454,6 +461,9 @@ def create_web_app(
             raise _http_error(422, "manual_task_invalid", str(error)) from None
         except GoogleTasksError as error:
             raise _http_error(502, "google_tasks_write_failed", str(error)) from None
+        finally:
+            # The service already does this; also here in case it was replaced.
+            runtime.tracked_tasks.invalidate()
         task = runtime.tracked_tasks.get(logical_id)
         if task is None:
             raise _http_error(
@@ -476,6 +486,8 @@ def create_web_app(
             raise _http_error(422, "manual_task_invalid", str(error)) from None
         except GoogleTasksError as error:
             raise _http_error(502, "google_tasks_write_failed", str(error)) from None
+        finally:
+            runtime.tracked_tasks.invalidate()
         task = runtime.tracked_tasks.get(logical_id)
         if task is None:
             raise _http_error(404, "task_not_found", "Tracked task was not found.")
@@ -723,7 +735,7 @@ def create_web_app(
     @api.post("/runs/{run_id}/cancel", status_code=202)
     def cancel_run(request: Request, run_id: int) -> dict[str, Any]:
         runtime = _runtime(request)
-        if runtime.store.get_run(run_id, include_events=False) is None:
+        if runtime.store.get_run_state(run_id) is None:
             raise _http_error(404, "run_not_found", "Run was not found.")
         if not runtime.runs.cancel(run_id):
             raise _http_error(
@@ -736,7 +748,7 @@ def create_web_app(
 
     def require_existing_run(request: Request, run_id: int) -> None:
         runtime = _runtime(request)
-        if runtime.store.get_run(run_id, include_events=False) is None:
+        if runtime.store.get_run_state(run_id) is None:
             raise _http_error(404, "run_not_found", "Run was not found.")
 
     @api.get("/runs/{run_id}/events", response_class=EventSourceResponse)
@@ -758,8 +770,17 @@ def create_web_app(
                     id=str(event.sequence),
                     retry=1000,
                 )
-            run = runtime.store.get_run(run_id, include_events=False)
-            if run is None or (run.status in TERMINAL_STATUSES and not events):
+            run = runtime.store.get_run_state(run_id)
+            if run is None:
+                break
+            if run.status in TERMINAL_STATUSES and not events:
+                # Ending without this reads as a dropped connection to EventSource, which
+                # would reconnect every second for as long as the page stays open.
+                yield ServerSentEvent(
+                    data={"run_id": run_id, "status": run.status.value},
+                    event="complete",
+                    id=str(cursor),
+                )
                 break
             if await request.is_disconnected():
                 break
@@ -1297,17 +1318,25 @@ def _queue_automatic_capture(
     )
 
 
-def _course_views(runtime: WebRuntime) -> list[CourseView]:
-    connections = connection_status(runtime.settings, port=runtime.port)
+def _course_views(
+    runtime: WebRuntime,
+    connections: ConnectionStatus | None = None,
+) -> list[CourseView]:
+    if connections is None:
+        connections = connection_status(runtime.settings, port=runtime.port)
     views: list[CourseView] = []
     for course_id, course in sorted(runtime.settings.courses.items()):
         source_ready = True
         if course.source.type == "browser":
+            # Readiness needs only freshness; get() would deep-copy the whole capture.
             try:
-                runtime.capture_broker.get(
-                    source_type_from_url(course.source.url),
-                    resource_id_from_url(course.source.url),
-                    max_age_seconds=course.source.freshness_seconds,
+                source_ready = (
+                    runtime.capture_broker.fresh_status(
+                        source_type_from_url(course.source.url),
+                        resource_id_from_url(course.source.url),
+                        max_age_seconds=course.source.freshness_seconds,
+                    )
+                    is not None
                 )
             except Exception:
                 source_ready = False

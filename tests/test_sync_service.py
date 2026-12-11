@@ -19,6 +19,7 @@ from canvas_task_sync.sync_service import (
     NullProgressSink,
     SyncCancelled,
     SyncService,
+    prepared_plan_from_json,
 )
 from canvas_task_sync.web_models import EventLevel, RunStage
 
@@ -56,9 +57,11 @@ class FakeBackend:
 class FakeSource:
     def __init__(self, capture) -> None:
         self.capture_value = capture
+        self.captures = 0
 
     def capture(self, *, include_image: bool):
         del include_image
+        self.captures += 1
         return self.capture_value
 
     def add_image(self, capture):
@@ -71,13 +74,19 @@ class FakeTasks:
         self.test_tasks: list[RemoteTask] = []
         self.created: list[str] = []
         self.fail_on_create: int | None = None
+        self.listings = 0
 
     def resolve_task_list(self, title: str):
         return ("list-2", "Tests") if title.casefold() == "tests" else ("list-1", "School")
 
     def list_tasks(self, tasklist_id: str):
+        self.listings += 1
         source = self.test_tasks if tasklist_id == "list-2" else self.tasks
         return [task.model_copy(deep=True) for task in source]
+
+    def get_task(self, tasklist_id: str, task_id: str):
+        source = self.test_tasks if tasklist_id == "list-2" else self.tasks
+        return next(task.model_copy(deep=True) for task in source if task.id == task_id)
 
     def create_task(self, tasklist_id: str, *, title: str, notes: str, due_date):
         if self.fail_on_create is not None and len(self.created) + 1 == self.fail_on_create:
@@ -93,7 +102,7 @@ class FakeTasks:
         return task
 
     def verify_due(self, tasklist_id: str, task_id: str, due_date):
-        task = next(task for task in self.list_tasks(tasklist_id) if task.id == task_id)
+        task = self.get_task(tasklist_id, task_id)
         assert task.due[:10] == due_date.isoformat() if due_date else task.due is None
         return task
 
@@ -446,10 +455,103 @@ def test_apply_rejects_stale_source_before_writes(
     )
     source.capture_value = spanish_capture.model_copy(update={"page_hash": "changed"})
 
+    # A preview approved later comes back from the control database and is re-captured.
+    stored = prepared_plan_from_json(prepared.model_dump_json())
     with pytest.raises(ValueError, match="source page changed"):
-        service.apply(prepared)
+        service.apply(stored)
     assert tasks.created == []
     assert not service.settings.resolved_state_path.exists()
+
+
+def test_apply_right_after_prepare_does_not_capture_the_source_again(
+    tmp_path,
+    spanish_course,
+    spanish_capture,
+    spanish_candidates,
+):
+    service, source, tasks, _backend = _service(
+        tmp_path,
+        spanish_course,
+        spanish_capture,
+        spanish_candidates,
+    )
+    prepared = service.prepare(
+        course_id="spanish",
+        include_past=True,
+        rebase_week=None,
+        extraction_mode=ExtractionMode.TEXT,
+    )
+    assert source.captures == 1 and prepared.source_is_fresh()
+    listings = tasks.listings
+    sink = RecordingSink()
+
+    service.apply(prepared, progress=sink)
+
+    # The capture this process just took is the source as reviewed; Google Tasks, the
+    # write target, is still read again: once per list, never once per action.
+    assert source.captures == 1
+    assert tasks.listings == listings + 2
+    assert len(tasks.created) > 1
+    revalidated = next(event for event in sink.events if event[0] == RunStage.REVALIDATE_PREVIEW)
+    assert revalidated[3]["source_check"] == "fresh_capture"
+
+    # Once the capture is no longer fresh, the same plan is captured again.
+    again = service.prepare(
+        course_id="spanish",
+        include_past=True,
+        rebase_week=None,
+        extraction_mode=ExtractionMode.TEXT,
+    )
+    again._captured_at -= 10_000
+    assert not again.source_is_fresh()
+    service.validate_prepared_plan(again)
+    assert source.captures == 3
+
+
+def test_a_plan_with_nothing_to_write_skips_source_and_task_list_checks(
+    tmp_path,
+    spanish_course,
+    spanish_capture,
+    spanish_candidates,
+):
+    service, source, tasks, _backend = _service(
+        tmp_path,
+        spanish_course,
+        spanish_capture,
+        spanish_candidates,
+    )
+    first = service.prepare(
+        course_id="spanish",
+        include_past=True,
+        rebase_week=None,
+        extraction_mode=ExtractionMode.TEXT,
+    )
+    service.apply(first)
+    second = service.prepare(
+        course_id="spanish",
+        include_past=True,
+        rebase_week=None,
+        extraction_mode=ExtractionMode.TEXT,
+    )
+    kinds = {action.kind.value for action in second.plan.actions}
+    assert kinds and not kinds & {"create", "update", "notes_cleanup"}
+    captures, listings = source.captures, tasks.listings
+    sink = RecordingSink()
+
+    # Even restored from the store and with the source since edited: nothing is written to
+    # Google Tasks, so there is nothing a changed source or task list could spoil.
+    source.capture_value = spanish_capture.model_copy(update={"page_hash": "changed"})
+    result = service.apply(prepared_plan_from_json(second.model_dump_json()), progress=sink)
+
+    assert (source.captures, tasks.listings) == (captures, listings)
+    assert result.applied_counts.get("unchanged", 0) == len(second.plan.actions)
+    revalidated = next(event for event in sink.events if event[0] == RunStage.REVALIDATE_PREVIEW)
+    assert revalidated[3]["source_check"] == "not_needed"
+
+    # The configuration is still checked.
+    service.settings.courses["spanish"].prefix = "ESP"
+    with pytest.raises(ValueError, match="configuration changed"):
+        service.apply(second)
 
 
 def test_apply_allows_unrelated_course_changes_in_shared_task_list(
@@ -1025,10 +1127,140 @@ def test_a_changed_alternative_agenda_makes_the_preview_stale(tmp_path, spanish_
     )
     prepared = _prepare(service)
     canvas.body = body.replace("Start Unit 3 lab", "Start Unit 3 lab report")
+    # The full check (this plan has no Google Tasks writes, which alone would skip it).
     with pytest.raises(ValueError, match="changed after this preview"):
-        service.apply(prepared)
+        service.validate_prepared_plan(prepared_plan_from_json(prepared.model_dump_json()))
     assert counter["verify"] == 1
     assert not service.settings.resolved_state_path.exists()
+
+
+def test_a_week_stays_on_the_agenda_its_first_applied_sync_used(tmp_path, spanish_course):
+    body = _table("Week of August 24", "Start Unit 3 lab")
+    service, _canvas, _counter, options, _gemini = _verifying_service(
+        tmp_path, spanish_course, body, [], provider="gemini"
+    )
+    prepared = _prepare(service)
+    assert options == [{}]
+    assert prepared.source_page_id == "weekly-agenda" and prepared.preferred_page_id is None
+
+    service.apply(prepared)
+    with StateStore(service.settings.resolved_state_path, writable=False) as state:
+        assert state.week_agenda("physics", "canvas:11126:week:2026-08-24") == "weekly-agenda"
+
+    # Later runs that week ask discovery to stay on it, and a stored preview's revalidation
+    # repeats the same preference.
+    again = _prepare(service)
+    assert options[-1] == {"preferred_page_id": "weekly-agenda"}
+    assert again.preferred_page_id == "weekly-agenda"
+    stored = prepared_plan_from_json(again.model_dump_json())
+    count = len(options)
+    service.validate_prepared_plan(stored)
+    assert len(options) == count + 1 and options[-1] == {"preferred_page_id": "weekly-agenda"}
+
+    # Another week starts with no preference.
+    from canvas_task_sync.sources.canvas import CanvasAgendaNotFound
+
+    with pytest.raises(CanvasAgendaNotFound):
+        service.prepare(
+            course_id="physics",
+            include_past=True,
+            rebase_week=None,
+            target_week_start=VERIFY_WEEK + timedelta(days=7),
+        )
+    assert options[-1] == {}
+
+
+def test_a_week_verified_before_agendas_were_recorded_stays_on_its_agenda(
+    tmp_path, spanish_course
+):
+    from canvas_task_sync.agenda_verification import AgendaReference, AgendaVerification
+
+    def stored(kind, identifier, *, uses_candidate=True) -> str:
+        return AgendaVerification(
+            status="verified",
+            agent_status="verified",
+            provider="claude",
+            provider_label="Claude",
+            model="claude-sonnet-5-5",
+            agent_key="claude:claude-sonnet-5-5|effort:high",
+            course_id="physics",
+            source_key="canvas:11126:week:2026-08-24",
+            target_week_start=VERIFY_WEEK,
+            fingerprint="candidate:old",
+            candidate=AgendaReference(kind=kind, id=identifier),
+            uses_candidate=uses_candidate,
+        ).model_dump_json(exclude={"cached"})
+
+    body = _table("Week of August 24", "Start Unit 3 lab")
+    service, _canvas, _counter, options, _gemini = _verifying_service(
+        tmp_path, spanish_course, body, [], provider="gemini"
+    )
+    key = {
+        "course_id": "physics",
+        "source_key": "canvas:11126:week:2026-08-24",
+        "verifier_version": "agenda-verifier-v1",
+        "agent_key": "claude:claude-sonnet-5-5|effort:high",
+    }
+    with StateStore(service.settings.resolved_state_path, writable=True) as state:
+        state.cache_agenda_verification(
+            **key,
+            fingerprint="candidate:old",
+            verification_json=stored("published_slides", "2PACX-x"),
+        )
+    _prepare(service)
+    assert options[-1] == {"preferred_page_id": "published_slides:2PACX-x"}
+
+    # A verdict that did not confirm discovery's own choice names no agenda to stay on.
+    with StateStore(service.settings.resolved_state_path, writable=True) as state:
+        state.cache_agenda_verification(
+            **key,
+            fingerprint="candidate:newer",
+            verification_json=stored("page", "weekly-agenda", uses_candidate=False),
+        )
+    _prepare(service)
+    assert options[-1] == {}
+
+
+def test_a_rejected_agenda_with_no_fallback_is_remembered_once_state_exists(
+    tmp_path, spanish_course
+):
+    from canvas_task_sync.agenda_verification import AgendaVerificationError
+
+    unresolved = {
+        "status": "unresolved",
+        "agenda": None,
+        "summary": "Nothing confirms this week.",
+        "evidence": [],
+        "concerns": [],
+    }
+    body = _table("Week of August 24", "Start Unit 3 lab")
+    service, canvas, counter, _options, _gemini = _verifying_service(
+        tmp_path, spanish_course, body, [dict(unresolved) for _ in range(4)]
+    )
+    # A preview never creates the state database, so the first rejection is not kept.
+    with pytest.raises(AgendaVerificationError):
+        _prepare(service)
+    assert counter["verify"] == 1
+    assert not service.settings.resolved_state_path.exists()
+
+    with StateStore(service.settings.resolved_state_path, writable=True):
+        pass
+    with pytest.raises(AgendaVerificationError):
+        _prepare(service)
+    assert counter["verify"] == 2
+
+    # The run failed before apply, yet the unchanged course is not asked about again.
+    sink = RecordingSink()
+    with pytest.raises(AgendaVerificationError):
+        _prepare(service, sink)
+    assert counter["verify"] == 2
+    assert "agenda_verification_started" not in [event[1] for event in sink.events]
+
+    # Any change to the course is a new question.
+    canvas.body = _table("Week of August 24", "Start Unit 3 lab, part 2")
+    with pytest.raises(AgendaVerificationError):
+        _prepare(service)
+    assert counter["verify"] == 3
 
 
 def test_an_agent_that_cannot_verify_fails_the_run_and_cancellation_is_reported(

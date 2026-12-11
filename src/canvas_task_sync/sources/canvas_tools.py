@@ -28,7 +28,6 @@ from canvas_task_sync.sources.canvas import (
     PAGE_SLUG_RE,
     CanvasAgendaSource,
     CanvasDocument,
-    CanvasHtmlParser,
     CanvasSourceError,
     HtmlNode,
     _agenda_tables,
@@ -36,12 +35,10 @@ from canvas_task_sync.sources.canvas import (
     _labeled_week_dates,
     _line_text,
     _nearest_table,
-    _parse_html,
 )
 from canvas_task_sync.sources.published_slides import (
     PublishedDeck,
     PublishedSlidesError,
-    fetch_published_deck,
     published_deck_id,
     slide_heading,
 )
@@ -122,7 +119,6 @@ class CanvasCourseReader:
         self.read_failures = 0
         self._published_session = published_session
         self._documents: dict[tuple[str, str], CanvasDocument] = {}
-        self._parsed: dict[int, CanvasHtmlParser] = {}
         self._rendered: dict[int, str] = {}
         self._links: dict[str, CourseLink] = {}
         self._link_ids: dict[tuple[str, str], str] = {}
@@ -139,12 +135,6 @@ class CanvasCourseReader:
             self.candidate_link = self._register(deck_url, "the candidate's Slides deck").link_id
 
     # --- Documents -------------------------------------------------------------------
-
-    def _parser(self, document: CanvasDocument) -> CanvasHtmlParser:
-        key = id(document)
-        if key not in self._parsed:
-            self._parsed[key] = _parse_html(document.body)
-        return self._parsed[key]
 
     def _spend_read(self) -> None:
         if self.reads >= self.max_reads:
@@ -201,7 +191,7 @@ class CanvasCourseReader:
         key = id(document)
         if key in self._rendered:
             return self._rendered[key]
-        parser = self._parser(document)
+        parser = document.parser
         numbers = {id(table): index for index, table in enumerate(_agenda_tables(parser), 1)}
         lines: list[str] = []
         current: list[str] = []
@@ -308,7 +298,7 @@ class CanvasCourseReader:
         return self._links[link_id]
 
     def _document_links(self, document: CanvasDocument) -> list[CourseLink]:
-        parser = self._parser(document)
+        parser = document.parser
         found: list[CourseLink] = []
         for node in parser.root.descendants({"a", "iframe"}):
             href = node.attrs.get("href" if node.tag == "a" else "src", "").strip()
@@ -342,19 +332,23 @@ class CanvasCourseReader:
         """Discovery's inventory, with the week each agenda table's heading names."""
         start = self.week_start
         window = (start - timedelta(weeks=OVERVIEW_WEEKS), start + timedelta(weeks=OVERVIEW_WEEKS))
+        documents = self.source.documents
+        assignment_documents = [document for document in documents if document.kind == "assignment"]
         lines = [
             f"Requested week: {describe_date(start)} to {describe_date(start + timedelta(6))}.",
             "",
-            f"Documents discovery read ({len(self.source.documents)}):",
+            f"Documents discovery read ({len(documents)}):",
         ]
-        for document in self.source.documents:
-            identifier = f" id={document.key}" if document.kind in {"page", "assignment"} else ""
+        for document in documents:
+            if document.kind == "assignment":
+                continue
+            identifier = f" id={document.key}" if document.kind == "page" else ""
             summary = [f'- {document.kind}{identifier} "{document.title}"']
             if document.context:
                 summary.append(f"[{document.context[:80]}]")
             if document.updated_on:
                 summary.append(f"edited {describe_date(document.updated_on)}")
-            parser = self._parser(document)
+            parser = document.parser
             tables = _agenda_tables(parser)
             if tables:
                 described = []
@@ -392,6 +386,12 @@ class CanvasCourseReader:
         )
         for local, assignment_id, name in sorted(due):
             lines.append(f'- assignment id={assignment_id} "{name}" due {describe_date(local)}')
+        if assignment_documents:
+            lines.extend(("", f"Assignment documents ({len(assignment_documents)}):"))
+            lines.extend(
+                f'- assignment id={document.key} "{document.title}"'
+                for document in assignment_documents
+            )
         return _parts("\n".join(lines), part)
 
     def search(self, query: str) -> str:
@@ -531,16 +531,11 @@ class CanvasCourseReader:
         if deck is None:
             if len(self._decks) >= MAX_DECK_READS:
                 raise ToolRefusal("No more published decks can be read in this check.")
-            # Public deck, separate credential-free session: the Canvas token never goes here.
-            session = self._published_session or requests.Session()
             try:
-                deck = fetch_published_deck(deck_id, session=session)
+                deck = self.source.published_deck(deck_id, session=self._published_session)
             except PublishedSlidesError as error:
                 self.read_failures += 1
                 raise ToolRefusal(f"The published deck could not be read: {error}") from error
-            finally:
-                if self._published_session is None:
-                    session.close()
             self._decks[deck_id] = deck
         lines = [UNTRUSTED, f'Published Slides deck "{deck.title}" ({len(deck.slides)} slides)']
         links: list[CourseLink] = []

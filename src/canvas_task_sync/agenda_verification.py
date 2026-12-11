@@ -233,6 +233,10 @@ class AgendaVerification(BaseModel):
     inventory: str = ""
     # True when this record came from the cache rather than a new agent turn. Not stored.
     cached: bool = False
+    # True when the agenda changed after the agent verified it and the record was carried
+    # onto the new content without an agent turn, because the agenda's own dates still
+    # place it in the week (``AgendaVerifier._carry_forward``).
+    carried_forward: bool = False
 
     @property
     def cacheable(self) -> bool:
@@ -279,6 +283,7 @@ class AgendaVerification(BaseModel):
             "provider": self.provider,
             "model": self.model,
             "cached": self.cached,
+            "carried_forward": self.carried_forward,
             "candidate": self.candidate.model_dump(mode="json") if self.candidate else None,
             "agenda": self.agenda.model_dump(mode="json") if self.agenda else None,
             "uses_candidate": self.uses_candidate,
@@ -695,6 +700,26 @@ def _named_agenda(
     return reference, capture, None
 
 
+def _established_agenda_stands(
+    source: CanvasAgendaSource, candidate: SourceCapture, accepted: list[CheckedEvidence]
+) -> bool:
+    """Whether discovery's agenda is the one this week already uses and still holds up.
+
+    It holds up when its own dates support the week, nothing in them contradicts it, and the
+    agent brought no checked evidence that the candidate itself belongs to another week.
+    """
+    preferred = getattr(source, "preferred_page_id", None)
+    if not preferred or candidate.page_id != preferred:
+        return False
+    week = source.target_week_start
+    facts = source.week_facts(candidate)
+    if week_conflict(facts, week) is not None or not week_support(facts, week, [], candidate):
+        return False
+    return not any(
+        item.source_kind == "candidate" and item.supports == "other_week" for item in accepted
+    )
+
+
 def check_verdict(
     verdict: AgendaVerdict,
     *,
@@ -735,6 +760,25 @@ def check_verdict(
             update={"table_number": verdict.agenda.table_number}
         )
         agenda_capture = candidate
+    if (
+        status == AgendaStatus.VERIFIED
+        and candidate is not None
+        and agenda_capture is not None
+        and reference is not None
+        and not uses_candidate
+        and _established_agenda_stands(source, candidate, accepted)
+    ):
+        # A course can hold two agendas that are both right for the week (a weekly page and
+        # a daily deck). Which one a week uses was settled by its first applied sync; an
+        # agent preferring the other is not a reason to move every task mid-week.
+        reasons.append(
+            f"{reference.label} was also offered as this week's agenda, but this week's "
+            "syncs already use discovery's agenda and its own dates still place it in the "
+            "week, so it was kept"
+        )
+        reference = candidate_reference(candidate)
+        agenda_capture = candidate
+        uses_candidate = True
 
     def downgrade(to: AgendaStatus, reason: str) -> None:
         nonlocal status
@@ -971,6 +1015,7 @@ class AgendaVerifier:
         agent_key: str = "",
         backend_factory: Callable[[], Any] | None = None,
         lookup: Callable[[str, str], AgendaVerification | None] | None = None,
+        lookup_latest: Callable[[str], AgendaVerification | None] | None = None,
         pinned: AgendaVerification | None = None,
         today: date | None = None,
         emit: Callable[[str, str, EventLevel, dict[str, Any]], None] | None = None,
@@ -984,6 +1029,7 @@ class AgendaVerifier:
         self.agent_key = agent_key
         self.backend_factory = backend_factory
         self.lookup = lookup or (lambda _source_key, _fingerprint: None)
+        self.lookup_latest = lookup_latest or (lambda _source_key: None)
         self.pinned = pinned
         self.today = today or date.today()
         self.emit = emit or (lambda *_args: None)
@@ -1034,7 +1080,58 @@ class AgendaVerifier:
                 return self._apply(source, capture, cached.model_copy(update={"cached": True}))
             except _StaleRecord:
                 self.record = None  # The agenda it chose has changed; verify afresh.
+        carried = self._carry_forward(source, capture, fingerprint, source_key)
+        if carried is not None:
+            return carried
         return self._verify(source, capture, missing, fingerprint, source_key)
+
+    def _carry_forward(
+        self,
+        source: CanvasAgendaSource,
+        capture: SourceCapture | None,
+        fingerprint: str,
+        source_key: str,
+    ) -> SourceCapture | None:
+        """Keep this week's verification when the verified agenda itself was only edited.
+
+        A daily Slides deck gains a slide every school day, and a weekly page is filled in
+        as the week goes on; each edit is a new discovery result. The agent already settled
+        which document is this week's agenda. If discovery still picks that same document
+        and the new content's own dates still place it in the week, with nothing in them
+        contradicting it, the verdict stands and no agent turn is spent. Anything else (a
+        different document, an agenda located by the agent rather than discovery, dates
+        that no longer support the week) is verified afresh.
+        """
+        if capture is None:
+            return None
+        previous = self.lookup_latest(source_key)
+        if (
+            previous is None
+            or previous.status != AgendaStatus.VERIFIED
+            or not previous.uses_candidate
+            or previous.candidate is None
+            or previous.target_week_start != source.target_week_start
+        ):
+            return None
+        reference = candidate_reference(capture)
+        if (reference.kind, reference.id) != (previous.candidate.kind, previous.candidate.id):
+            return None
+        week = source.target_week_start
+        facts = source.week_facts(capture)
+        if week_conflict(facts, week) is not None or not week_support(facts, week, [], capture):
+            return None
+        record = previous.model_copy(
+            update={
+                "fingerprint": fingerprint,
+                "page_hash": capture.page_hash,
+                "candidate": reference,
+                "cached": False,
+                "carried_forward": True,
+            }
+        )
+        self.record = record
+        self._announce(record)
+        return _annotated(capture, record)
 
     def _apply(
         self,
@@ -1145,6 +1242,11 @@ class AgendaVerifier:
         message = record.describe()
         if record.cached:
             message = f"{message} (Reused the verification of this unchanged agenda.)"
+        elif record.carried_forward:
+            message = (
+                f"{message} (The agenda was edited since it was verified; its own dates still "
+                "place it in this week, so the verification was kept.)"
+            )
         self.emit(
             "agenda_verified" if verified else "agenda_unverified",
             message,
@@ -1165,6 +1267,7 @@ def _annotated(capture: SourceCapture, record: AgendaVerification) -> SourceCapt
         "model": record.model,
         "uses_candidate": record.uses_candidate,
         "cached": record.cached,
+        "carried_forward": record.carried_forward,
         "summary": record.summary,
     }
     return capture.model_copy(update={"source_metadata": metadata})

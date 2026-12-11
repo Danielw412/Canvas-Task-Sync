@@ -134,7 +134,9 @@ def course_routes(body: str, *, extra_pages=()) -> dict[str, object]:
     return routes
 
 
-def canvas_source(routes, *, week=WEEK, current=WEEK) -> tuple[CanvasAgendaSource, FakeSession]:
+def canvas_source(
+    routes, *, week=WEEK, current=WEEK, preferred=None
+) -> tuple[CanvasAgendaSource, FakeSession]:
     session = FakeSession(routes)
     return (
         CanvasAgendaSource(
@@ -145,6 +147,7 @@ def canvas_source(routes, *, week=WEEK, current=WEEK) -> tuple[CanvasAgendaSourc
             token="test-token",
             session=session,
             timezone_name="America/New_York",
+            preferred_page_id=preferred,
         ),
         session,
     )
@@ -249,7 +252,15 @@ class Recorder:
         return [event[0] for event in self.events]
 
 
-def verifier(course, agent=None, *, lookup=None, events=None, cancelled=lambda: False):
+def verifier(
+    course,
+    agent=None,
+    *,
+    lookup=None,
+    lookup_latest=None,
+    events=None,
+    cancelled=lambda: False,
+):
     return AgendaVerifier(
         course_id="physics",
         course=course,
@@ -259,6 +270,7 @@ def verifier(course, agent=None, *, lookup=None, events=None, cancelled=lambda: 
         agent_key="claude:claude-sonnet-5-5|effort:medium",
         backend_factory=(lambda: agent) if agent is not None else None,
         lookup=lookup,
+        lookup_latest=lookup_latest,
         today=WEEK,
         emit=events if events is not None else Recorder(),
         cancelled=cancelled,
@@ -1107,3 +1119,185 @@ def test_an_agenda_with_no_week_label_cannot_be_called_mislabeled(course):
     # With no candidate, citing one is set aside rather than matched against anything.
     assert check.record.evidence[1].problem == "its source could not be found in this course"
     assert 'never use kind "candidate"' in agent.prompts[0]
+
+
+# --- Carrying a verification onto an edited agenda -----------------------------------------
+
+
+def candidate_verdict() -> dict[str, object]:
+    return verdict(
+        "verified",
+        named("candidate", None),
+        [
+            evidence(
+                "heading_date",
+                "Week of August 24",
+                source=("candidate", None),
+                stated="2026-08-24",
+                supports="requested_week",
+            )
+        ],
+    )
+
+
+def verified_candidate(course, body=CORRECT) -> AgendaVerification:
+    first = verifier(course, ScriptedAgent(candidate_verdict()))
+    resolve(first, canvas_source(course_routes(body))[0])
+    return AgendaVerification.model_validate_json(first.record.model_dump_json())
+
+
+EDITED = CORRECT.replace("<td>Lab</td>", "<td>Lab, then Unit 3 quiz review</td>", 1)
+
+
+def test_an_edited_agenda_keeps_its_verification_without_an_agent_turn(course):
+    stored = verified_candidate(course)
+    edited = canvas_source(course_routes(EDITED))[0].capture(include_image=False)
+    assert edited.page_hash != stored.page_hash
+
+    agent = ScriptedAgent()
+    events = Recorder()
+    asked: list[str] = []
+
+    def latest(source_key):
+        asked.append(source_key)
+        return stored
+
+    check = verifier(course, agent, lookup_latest=latest, events=events)
+    capture = resolve(check, canvas_source(course_routes(EDITED))[0])
+
+    assert agent.prompts == []
+    assert asked == [f"canvas:{COURSE_ID}:week:2026-08-24"]
+    assert capture.page_hash == edited.page_hash
+    record = check.record
+    assert record.status == AgendaStatus.VERIFIED and record.carried_forward
+    # Stored again under what discovery saw this time, so the next run is an exact hit.
+    assert not record.cached
+    assert record.fingerprint == f"candidate:{edited.page_hash}"
+    assert record.page_hash == edited.page_hash
+    assert events.types == ["agenda_verified"]
+    assert "verification was kept" in events.events[-1][1]
+    assert capture.source_metadata["agenda_verification"]["carried_forward"] is True
+
+    # A preview built on the carried record replays like any other.
+    replayed = resolve(
+        AgendaVerifier.replay(record, course=course), canvas_source(course_routes(EDITED))[0]
+    )
+    assert replayed.page_hash == edited.page_hash
+
+
+def test_a_verification_is_not_carried_onto_a_different_document(course):
+    stored = verified_candidate(course)
+    other = {
+        "url": "week-2",
+        "title": "Agenda",
+        "html_url": f"{BASE}/courses/{COURSE_ID}/pages/week-2",
+        "updated_at": "2026-08-24T15:00:00Z",
+        "body": agenda_table(
+            "Week of August 24 to August 28",
+            "Monday|Start Unit 3 lab and Friday homework",
+            link(501, "Practice set 4"),
+            tuesday="Wednesday and Thursday lab; classwork and assignments",
+        ),
+    }
+    routes = course_routes("<p>Moved to the new agenda page.</p>", extra_pages=[other])
+    chosen = canvas_source(routes)[0].capture(include_image=False)
+    assert chosen.page_id == "week-2"
+
+    agent = ScriptedAgent(candidate_verdict())
+    check = verifier(course, agent, lookup_latest=lambda _key: stored)
+    resolve(check, canvas_source(routes)[0])
+    assert len(agent.prompts) == 1
+    assert not check.record.carried_forward
+
+
+def test_an_agenda_the_agent_located_itself_is_not_carried_forward(course):
+    first = verifier(course, ScriptedAgent(located()))
+    resolve(first, canvas_source(course_routes(UNDATED_CURRENT))[0])
+    stored = first.record
+    assert not stored.uses_candidate
+
+    agent = ScriptedAgent(verdict("unresolved", None))
+    check = verifier(course, agent, lookup_latest=lambda _key: stored)
+    with pytest.raises(AgendaVerificationError):
+        resolve(check, canvas_source(course_routes(CORRECT))[0])
+    assert len(agent.prompts) == 1
+
+
+def test_a_rejection_is_never_carried_forward(course):
+    first = verifier(course, ScriptedAgent(verdict("unresolved", None)))
+    with pytest.raises(AgendaVerificationError):
+        resolve(first, canvas_source(course_routes(CORRECT))[0])
+    agent = ScriptedAgent(candidate_verdict())
+    check = verifier(course, agent, lookup_latest=lambda _key: first.record)
+    resolve(check, canvas_source(course_routes(EDITED))[0])
+    assert len(agent.prompts) == 1
+    assert check.record.status == AgendaStatus.VERIFIED and not check.record.carried_forward
+
+
+# --- A week's established agenda ----------------------------------------------------------
+
+
+def _two_valid_agendas():
+    """A weekly page discovery picks, and a second page that is just as right for the week."""
+    other = {
+        "url": "unit-3-agenda",
+        "title": "Unit 3 agenda",
+        "html_url": f"{BASE}/courses/{COURSE_ID}/pages/unit-3-agenda",
+        "body": agenda_table("Unit 3", "Monday|Start Unit 3 lab", link(501, "Practice set 4")),
+    }
+    return course_routes(CORRECT, extra_pages=[other])
+
+
+def _prefers_the_other(*extra):
+    return verdict(
+        "verified",
+        named(identifier="unit-3-agenda", table=1),
+        [
+            evidence(
+                "assignment_due",
+                "Practice set 4",
+                source=("assignment", "501"),
+                stated="2026-08-25",
+                supports="requested_week",
+            ),
+            *extra,
+        ],
+    )
+
+
+def test_an_agents_preferred_alternative_does_not_move_a_week_off_its_established_agenda(
+    course,
+):
+    # Without an established agenda the agent's choice stands, as before.
+    free = verifier(course, ScriptedAgent(_prefers_the_other()))
+    assert resolve(free, canvas_source(_two_valid_agendas())[0]).page_id == "unit-3-agenda"
+
+    # This week's applied syncs already use the weekly page, and its own heading still
+    # names the week: it is kept, and the record says why.
+    check = verifier(course, ScriptedAgent(_prefers_the_other()))
+    capture = resolve(check, canvas_source(_two_valid_agendas(), preferred="weekly-agenda")[0])
+    record = check.record
+    assert capture.page_id == "weekly-agenda"
+    assert record.status == AgendaStatus.VERIFIED and record.uses_candidate
+    assert record.agenda.id == "weekly-agenda"
+    assert any("so it was kept" in reason for reason in record.reasons)
+    replayed = resolve(
+        AgendaVerifier.replay(record, course=course),
+        canvas_source(_two_valid_agendas(), preferred="weekly-agenda")[0],
+    )
+    assert replayed.page_hash == capture.page_hash
+
+
+def test_checked_evidence_against_the_established_agenda_still_lets_the_agent_replace_it(
+    course,
+):
+    against = evidence(
+        "heading_date",
+        "Week of August 17",
+        source=("candidate", None),
+        stated="2026-08-17",
+        supports="other_week",
+    )
+    check = verifier(course, ScriptedAgent(_prefers_the_other(against)))
+    capture = resolve(check, canvas_source(_two_valid_agendas(), preferred="weekly-agenda")[0])
+    assert capture.page_id == "unit-3-agenda" and not check.record.uses_candidate

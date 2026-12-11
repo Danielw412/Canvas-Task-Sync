@@ -61,6 +61,7 @@ describe('SimpleApp', () => {
   afterEach(() => vi.unstubAllGlobals())
 
   it('starts automatic sync-all, streams JSON, and clears the console on the next run', async () => {
+    const postMessage = vi.spyOn(window, 'postMessage')
     const requests: Array<{ url: string; init?: RequestInit }> = []
     vi.stubGlobal('fetch', vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = String(input)
@@ -70,7 +71,7 @@ describe('SimpleApp', () => {
       if (url.includes('/api/v1/operations?')) return response([])
       if (url.includes('/api/v1/runs?limit=50')) return response([run])
       if (url.endsWith('/api/v1/bootstrap')) return response({ csrf_token: 'csrf' })
-      if (url.endsWith('/api/v1/runs/all')) return response({ operation_id: 'op-all', run_ids: [1] }, 202)
+      if (url.endsWith('/api/v1/runs/all')) return response({ operation_id: 'op-all', run_ids: [1], capture_request_ids: ['request-1'] }, 202)
       if (url.endsWith('/api/v1/runs/1')) return response({
         ...run,
         include_past: false,
@@ -108,6 +109,8 @@ describe('SimpleApp', () => {
     fireEvent.click(await screen.findByRole('button', { name: 'Sync all courses' }))
     await waitFor(() => expect(FakeEventSource.instances).toHaveLength(1))
     expect(JSON.parse(String(requests.find((item) => item.url.endsWith('/runs/all'))?.init?.body))).toMatchObject({ mode: 'auto_apply' })
+    expect(postMessage).toHaveBeenCalledWith({ source: 'canvas-task-sync-web', type: 'capture-requested' }, window.location.origin)
+    postMessage.mockRestore()
 
     act(() => FakeEventSource.instances[0].emit('log', {
       id: 1,

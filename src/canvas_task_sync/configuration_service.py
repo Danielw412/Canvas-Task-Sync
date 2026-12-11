@@ -97,6 +97,9 @@ class ConfigurationService:
     def save_extraction_agent(self, agent: ExtractionAgentSettings) -> ProjectSettings:
         document = self._document()
         payload = agent.model_dump(mode="json")
+        if payload.get("verification_effort") is None:
+            # Settings does not edit it: leave whatever the file says rather than writing null.
+            payload.pop("verification_effort", None)
         existing = document.get("extraction_agent")
         if hasattr(existing, "items"):
             _merge_mapping(existing, payload)

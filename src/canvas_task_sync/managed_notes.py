@@ -178,12 +178,59 @@ def merge_generated_description(notes: str | None, generated_block: str) -> str:
     return f"{value}{separator}{generated_block}"
 
 
-def compose_task_notes(notes: str | None, draft: DraftTask) -> str:
-    """Return the current description without exposing internal sync markers."""
+def _replace_part(value: str, old: str, new: str) -> str:
+    """Replace the first ``old`` in ``value``; an empty ``new`` also drops its separator."""
+    if new:
+        return value.replace(old, new, 1)
+    for candidate in (f"\n\n{old}", f"{old}\n\n", old):
+        if candidate in value:
+            return value.replace(candidate, "", 1)
+    return value
 
-    del notes
-    description = build_generated_description(draft.details, draft.assignment_url)
-    return set_due_date_uncertain_note(description, uncertain=draft.due_uncertain)
+
+def compose_task_notes(
+    existing_notes: str | None,
+    draft: DraftTask,
+    *,
+    previous_details: str | None = None,
+) -> str:
+    """Return the task notes with our description current and the user's text untouched.
+
+    ``previous_details`` is the description the last sync wrote. Notes that are empty or hold
+    only that description are rewritten. When the user added text around it, only our part
+    is replaced. When our description is gone (the user rewrote the notes), the user's text
+    is left exactly as it is; only the reserved "Due date uncertain" line still follows the
+    due date. Legacy sync blocks are always ours and are replaced in place.
+    """
+
+    value = existing_notes or ""
+    new = build_generated_description(draft.details, draft.assignment_url)
+    legacy = False
+    for find_bounds in (_managed_bounds, _generated_description_bounds):
+        bounds = find_bounds(value)
+        if bounds is None:
+            continue
+        start, end = bounds
+        if new and not legacy:
+            value = f"{value[:start]}{new}{value[end:]}"
+        elif find_bounds is _managed_bounds:
+            value = strip_managed_block(value)
+        else:
+            value = strip_generated_description(value)
+        legacy = True
+    if legacy:
+        return set_due_date_uncertain_note(value, uncertain=draft.due_uncertain)
+
+    body = set_due_date_uncertain_note(value, uncertain=False)
+    previous = (previous_details or "").strip()
+    if not body.strip() or (previous and body.strip() == previous):
+        body = new
+    elif previous and previous in body:
+        body = _replace_part(body, previous, new)
+    # Otherwise the user replaced our description (or it is already current): their text
+    # stays exactly as it is. Only the reserved uncertainty line, which is ours, follows
+    # the due date.
+    return set_due_date_uncertain_note(body, uncertain=draft.due_uncertain)
 
 
 def set_due_date_uncertain_note(notes: str | None, *, uncertain: bool) -> str:

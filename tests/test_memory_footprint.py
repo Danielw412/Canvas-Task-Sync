@@ -31,6 +31,7 @@ DEFERRED_MODULES = [
     "canvas_task_sync.run_executor",
     # Claude and Codex load only for an agent extraction, inside the worker.
     "canvas_task_sync.agent_backends",
+    "canvas_task_sync.agent_router_backends",
     "claude_agent_sdk",
     "openai_codex",
 ]

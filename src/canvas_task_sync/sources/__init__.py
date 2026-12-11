@@ -143,6 +143,7 @@ def create_course_source_adapter(
     target_week_start: Any,
     acquisition_strategy: AcquisitionStrategy = AcquisitionStrategy.AUTO,
     agenda_resolver: Any | None = None,
+    preferred_page_id: str | None = None,
     **kwargs: Any,
 ) -> SourceAdapter:
     canvas_factory: Any | None = None
@@ -155,6 +156,7 @@ def create_course_source_adapter(
             base_url=course.canvas_base_url,
             timezone_name=course.timezone,
             agenda_override=course.canvas_agenda_override,
+            preferred_page_id=preferred_page_id,
         )
 
     fallback_factory: Any | None = None

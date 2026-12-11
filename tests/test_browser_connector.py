@@ -163,10 +163,43 @@ def test_broker_is_bounded_ephemeral_and_reports_missing_or_stale_captures():
         broker.get("google_slides", "slides_fixture")
     assert broker.get("google_docs", "docs_fixture").resource_id == "docs_fixture"
 
+    assert broker.fresh_status("google_slides", "slides_fixture") is None
+    status = broker.fresh_status("google_docs", "docs_fixture")
+    assert status is not None and status.item_count == 1
+
     record = broker._records[("google_docs", "docs_fixture")]  # Controlled clock edge fixture.
+    record.received_at = datetime.now(UTC) - timedelta(seconds=30)
+    # Too old for this caller's freshness, but a status check never evicts the capture.
+    assert broker.fresh_status("google_docs", "docs_fixture", max_age_seconds=10) is None
+    assert broker.fresh_status("google_docs", "docs_fixture") is not None
     record.received_at = datetime.now(UTC) - timedelta(minutes=2)
+    assert broker.fresh_status("google_docs", "docs_fixture") is None
     with pytest.raises(BrowserCaptureError, match="No recent browser capture|expired"):
         broker.get("google_docs", "docs_fixture")
+
+
+def test_course_readiness_reads_capture_freshness_without_copying_the_capture(tmp_path):
+    app = create_web_app(_write_browser_project(tmp_path))
+    with TestClient(app) as client:
+        broker = app.state.runtime.capture_broker
+
+        def no_copies(*_args, **_kwargs):
+            raise AssertionError("readiness must not copy capture content")
+
+        broker.get = no_copies
+        before = client.get("/api/v1/courses").json()
+        broker.put(
+            _envelope(
+                source_type="google_sheets",
+                source_url=SHEETS_URL,
+                resource_id="sheets_fixture",
+                items=[BrowserCaptureItem(id="0:A1", kind="cell", text="Read", sheet_id="0")],
+            )
+        )
+        after = client.get("/api/v1/courses").json()
+
+    assert before[0]["readiness_message"] == "Browser capture needed"
+    assert after[0]["readiness_message"] != "Browser capture needed"
 
 
 def test_automatic_capture_queue_is_fifo_deduplicated_and_reports_failures():

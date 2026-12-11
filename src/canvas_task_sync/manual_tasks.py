@@ -25,8 +25,12 @@ class ManualTaskService:
         *,
         credentials_loader: Callable[..., Any] | None = None,
         tasks_client_factory: Callable[[Any], Any] | None = None,
+        on_write: Callable[[], None] | None = None,
     ) -> None:
         self.settings = settings
+        # Told after every attempt to write Google Tasks, successful or not, so a reader
+        # holding a recent snapshot of the lists never answers with what this replaced.
+        self.on_write = on_write
         # Resolved on first use: importing the Google client at module scope would
         # put ~14 MB back into a web process that may never touch Google Tasks.
         self._credentials_loader = credentials_loader
@@ -61,6 +65,19 @@ class ManualTaskService:
         client = self._client()
         tasklist_title = self._destination(course, payload.task_type)
         tasklist_id, resolved_title = client.resolve_task_list(tasklist_title)
+        try:
+            return self._create(client, course, payload, tasklist_id, resolved_title)
+        finally:
+            self._written()
+
+    def _create(
+        self,
+        client: Any,
+        course: Any,
+        payload: ManualTaskSave,
+        tasklist_id: str,
+        resolved_title: str,
+    ) -> str:
         title = _prefixed_title(payload.title, course.prefix)
         remote = client.create_task(
             tasklist_id,
@@ -113,6 +130,19 @@ class ManualTaskService:
         existing = client.get_task(record.tasklist_id, record.google_task_id)
         if existing.deleted:
             raise ManualTaskError("The linked Google Task was deleted and cannot be edited.")
+        try:
+            self._update(client, course, record, existing, payload)
+        finally:
+            self._written()
+
+    def _update(
+        self,
+        client: Any,
+        course: Any,
+        record: StateRecord,
+        existing: Any,
+        payload: ManualTaskSave,
+    ) -> None:
         title = _prefixed_title(payload.title, course.prefix)
         client.update_task(
             record.tasklist_id,
@@ -148,6 +178,10 @@ class ManualTaskService:
         )
         with StateStore(self.settings.resolved_state_path, writable=True) as state:
             state.upsert_record(updated)
+
+    def _written(self) -> None:
+        if self.on_write is not None:
+            self.on_write()
 
     def _client(self) -> Any:
         try:

@@ -45,8 +45,9 @@ DEFAULT_AGENT_CONCURRENCY = 3
 def agent_concurrency() -> int:
     """Agent turns one process runs at once; ``CANVAS_TASK_SYNC_AGENT_CONCURRENCY`` overrides.
 
-    Each turn is a Claude Code or Codex process of a few hundred megabytes, so this, not the
-    run queue's width, is what bounds the memory parallel runs take.
+    Through the SDKs each turn is a Claude Code or Codex process of a few hundred megabytes,
+    so this, not the run queue's width, is what bounds the memory parallel runs take. Turns
+    sent straight to a token router hold no process and use a wider limit of their own.
     """
     try:
         value = int(os.getenv("CANVAS_TASK_SYNC_AGENT_CONCURRENCY") or DEFAULT_AGENT_CONCURRENCY)

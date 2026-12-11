@@ -55,6 +55,7 @@ AgentProvider = Literal["gemini", "claude", "codex"]
 AgentEffort = Literal["low", "medium", "high", "xhigh", "max"]
 AGENT_PROVIDER_LABELS: dict[str, str] = {"gemini": "Gemini", "claude": "Claude", "codex": "Codex"}
 _AGENT_EFFORTS: tuple[str, ...] = ("low", "medium", "high", "xhigh", "max")
+DEFAULT_VERIFICATION_EFFORT_CEILING = "medium"
 
 
 class AgentModelOption(BaseModel):
@@ -103,6 +104,10 @@ class ExtractionAgentSettings(BaseModel):
     provider: AgentProvider = "gemini"
     model: str | None = None
     effort: AgentEffort = "medium"
+    # Effort for the agenda check that runs before extraction (Claude and Codex only). Unset,
+    # it follows ``effort`` but never above medium: confirming which page is this week's
+    # agenda is a narrower question than extracting from it.
+    verification_effort: AgentEffort | None = None
 
     @model_validator(mode="after")
     def validate_model(self) -> ExtractionAgentSettings:
@@ -119,6 +124,15 @@ class ExtractionAgentSettings(BaseModel):
         if option.efforts and self.effort not in option.efforts:
             raise ValueError(
                 f"{option.label} effort must be one of: {', '.join(option.efforts)}"
+            )
+        if (
+            option.efforts
+            and self.verification_effort is not None
+            and self.verification_effort not in option.efforts
+        ):
+            raise ValueError(
+                f"{option.label} verification effort must be one of: "
+                f"{', '.join(option.efforts)}"
             )
         return self
 
@@ -205,6 +219,11 @@ class ExtractionSettings(BaseModel):
             raise ValueError(
                 "assignments_default_due cannot be days_after; state a days-after rule in the "
                 "course's AI instructions instead"
+            )
+        if value == DueRelation.UNCLEAR:
+            raise ValueError(
+                "assignments_default_due cannot be unclear; say which items have unclear due "
+                "dates in the course's AI instructions instead"
             )
         return value
 
@@ -487,6 +506,17 @@ class ProjectSettings(BaseModel):
             models=[agent.model],
             effort=agent.effort if option is not None and option.efforts else None,
         )
+
+    def verification_agent_for(self, course: CourseSettings) -> ResolvedExtractionAgent:
+        """The agent that checks the Canvas agenda: extraction's, at the verification effort."""
+        agent = self.extraction_agent_for(course)
+        if agent.effort is None or agent.provider == "gemini":
+            return agent
+        configured = self.extraction_agent.verification_effort
+        if configured is None:
+            ceiling = _AGENT_EFFORTS.index(DEFAULT_VERIFICATION_EFFORT_CEILING)
+            configured = _AGENT_EFFORTS[min(_AGENT_EFFORTS.index(agent.effort), ceiling)]
+        return agent.model_copy(update={"effort": configured})
 
     def course(self, course_id: str) -> CourseSettings:
         try:

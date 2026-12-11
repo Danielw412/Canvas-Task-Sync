@@ -64,6 +64,9 @@ class DueRelation(StrEnum):
     # A fixed number of days after the agenda row, from the source or a course rule such as
     # "Pearson assignments are due 2 days after they are assigned".
     DAYS_AFTER = "days_after"
+    # Only when the course's own instructions say to leave an item's due date unclear
+    # ("put due date unclear if it's unclear"). The task is made without a date.
+    UNCLEAR = "unclear"
     NONE = "none"
 
 

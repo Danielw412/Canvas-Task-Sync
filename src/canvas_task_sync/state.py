@@ -59,6 +59,13 @@ CREATE TABLE IF NOT EXISTS agenda_verification_cache (
     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
     PRIMARY KEY (course_id, source_key, fingerprint, verifier_version, agent_key)
 );
+CREATE TABLE IF NOT EXISTS week_agendas (
+    course_id TEXT NOT NULL,
+    source_key TEXT NOT NULL,
+    page_id TEXT NOT NULL,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (course_id, source_key)
+);
 """
 
 TASK_MAPPING_COLUMNS: dict[str, str] = {
@@ -131,6 +138,9 @@ class StateStore:
         # queries are small, so the pages are not worth the resident memory.
         self.connection.execute("PRAGMA cache_size = -512")
         self.connection.row_factory = sqlite3.Row
+        # Read once per connection: the columns only change in a writable open's migration,
+        # which has already run by now.
+        self._record_columns: str | None = None
 
     def close(self) -> None:
         self.connection.close()
@@ -157,11 +167,13 @@ class StateStore:
                 )
 
     def _record_select(self) -> str:
-        existing = self._task_mapping_column_names()
-        return ", ".join(
-            name if name in existing else f"{fallback} AS {name}"
-            for name, fallback in STATE_RECORD_COLUMNS
-        )
+        if self._record_columns is None:
+            existing = self._task_mapping_column_names()
+            self._record_columns = ", ".join(
+                name if name in existing else f"{fallback} AS {name}"
+                for name, fallback in STATE_RECORD_COLUMNS
+            )
+        return self._record_columns
 
     def _read_records(
         self,
@@ -391,5 +403,59 @@ class StateStore:
                 updated_at = CURRENT_TIMESTAMP
             """,
             (course_id, source_key, fingerprint, verifier_version, agent_key, verification_json),
+        )
+        self.connection.commit()
+
+    def latest_agenda_verification(
+        self,
+        *,
+        course_id: str,
+        source_key: str,
+        verifier_version: str | None = None,
+        agent_key: str | None = None,
+    ) -> str | None:
+        """The most recently stored verification of this week's agenda, whatever it saw.
+
+        The caller decides whether it still applies; an exact match on the discovery result
+        is ``cached_agenda_verification``. Without a version or agent, any agent's counts.
+        """
+        try:
+            row = self.connection.execute(
+                """
+                SELECT verification_json FROM agenda_verification_cache
+                 WHERE course_id = ? AND source_key = ?
+                   AND (? IS NULL OR verifier_version = ?)
+                   AND (? IS NULL OR agent_key = ?)
+                 ORDER BY updated_at DESC, rowid DESC
+                 LIMIT 1
+                """,
+                (course_id, source_key, verifier_version, verifier_version, agent_key, agent_key),
+            ).fetchone()
+        except sqlite3.OperationalError:
+            return None
+        return None if row is None else str(row["verification_json"])
+
+    def week_agenda(self, course_id: str, source_key: str) -> str | None:
+        """The agenda (its capture's ``page_id``) this week's applied syncs have used."""
+        try:
+            row = self.connection.execute(
+                "SELECT page_id FROM week_agendas WHERE course_id = ? AND source_key = ?",
+                (course_id, source_key),
+            ).fetchone()
+        except sqlite3.OperationalError:
+            return None
+        return None if row is None else str(row["page_id"])
+
+    def remember_week_agenda(self, course_id: str, source_key: str, page_id: str) -> None:
+        """Record the agenda a week's sync applied, so later runs that week stay on it."""
+        if not self.writable or not page_id:
+            return
+        self.connection.execute(
+            """
+            INSERT INTO week_agendas (course_id, source_key, page_id) VALUES (?, ?, ?)
+            ON CONFLICT(course_id, source_key)
+            DO UPDATE SET page_id = excluded.page_id, updated_at = CURRENT_TIMESTAMP
+            """,
+            (course_id, source_key, page_id),
         )
         self.connection.commit()

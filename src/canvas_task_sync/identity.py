@@ -143,6 +143,49 @@ def same_task_title(left: str, right: str) -> bool:
     return bool(key) and key == _title_key(right)
 
 
+# Words that name a kind of recurring assessment rather than one assessment. A title made only
+# of these ("Vocab Quiz", "Weekly Reading Check Quiz") cannot identify a reschedule.
+GENERIC_ASSESSMENT_WORDS = frozenset(
+    {
+        "a", "an", "the", "of", "on", "in", "for", "and", "over", "about", "covering",
+        "vocab", "vocabulary", "reading", "pop", "weekly", "daily", "practice", "review",
+        "check", "checkpoint", "mini", "quick", "spelling", "grammar", "homework", "hw",
+        "warm", "up", "bellringer", "entry", "exit", "ticket", "content", "unit",
+        "chapter", "lesson", "module", "topic", "retake", "makeup", "make",
+    }
+)
+ASSESSMENT_TYPES = frozenset({TaskType.QUIZ, TaskType.TEST})
+ASSESSMENT_TITLE_PATTERN = re.compile(r"\b(?:quiz|test|exam|midterm|final)\b", re.IGNORECASE)
+
+
+def _specific_assessment_key(title: str) -> str:
+    """The title key of a named assessment ("Personality"), or "" for a generic one."""
+    key = _title_key(COURSE_PREFIX_PATTERN.sub("", title))
+    if not set(key.split()) - GENERIC_ASSESSMENT_WORDS:
+        return ""
+    return key
+
+
+def _rescheduled_assessment(draft: DraftTask, record: StateRecord) -> bool:
+    """True when a dropped assessment and an added one in the same agenda are one item.
+
+    "PERSONALITY QUIZ" on Friday becoming "We will quiz on Tuesday" shares no evidence
+    wording, only the assessment's name. A specific name, the same task type, and the same
+    agenda source make it a reschedule; the caller also requires a one-to-one pairing.
+    """
+    if draft.task_type not in ASSESSMENT_TYPES or record.source_key != draft.source_key:
+        return False
+    if record.task_type is None:
+        if not ASSESSMENT_TITLE_PATTERN.search(record.title):
+            return False
+    elif record.task_type != draft.task_type:
+        return False
+    key = _specific_assessment_key(draft.title)
+    return bool(key) and key == _specific_assessment_key(record.title) and not (
+        _numbers_conflict(draft, record)
+    )
+
+
 def _draft_due(draft: DraftTask) -> str | None:
     return draft.due_date.isoformat() if draft.due_date else None
 
@@ -361,6 +404,26 @@ def resolve_logical_ids(
             pairs[index] = matches[0]
     claimed = Counter(record.logical_id for record in pairs.values())
     for index, record in pairs.items():
+        if claimed[record.logical_id] == 1:
+            resolved[index] = record.logical_id
+            available.pop(record.logical_id, None)
+
+    # A named assessment this agenda moved to another day ("PERSONALITY QUIZ" on Friday,
+    # then "We will quiz on Tuesday") is the same task, updated rather than duplicated. Only
+    # a one-to-one pairing of a dropped and an added assessment is accepted.
+    assessment_pairs: dict[int, StateRecord] = {}
+    for index in range(len(drafts)):
+        if index in resolved:
+            continue
+        matches = [
+            record
+            for record in available.values()
+            if _rescheduled_assessment(drafts[index], record)
+        ]
+        if len(matches) == 1:
+            assessment_pairs[index] = matches[0]
+    claimed = Counter(record.logical_id for record in assessment_pairs.values())
+    for index, record in assessment_pairs.items():
         if claimed[record.logical_id] == 1:
             resolved[index] = record.logical_id
             available.pop(record.logical_id, None)

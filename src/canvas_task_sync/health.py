@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from pathlib import Path
 from time import perf_counter
@@ -23,6 +24,9 @@ from canvas_task_sync.web_models import (
     HealthState,
 )
 from canvas_task_sync.week import monday_for
+
+# Course source checks crawl Canvas; a few at once, without flooding it.
+MAX_PARALLEL_SOURCE_CHECKS = 4
 
 
 def _now() -> datetime:
@@ -287,6 +291,39 @@ def agent_health_check(provider: str) -> HealthCheck:
     )
 
 
+def _task_list_check(
+    selected_id: str,
+    course: CourseSettings,
+    task_lists: dict[str, tuple[dict[str, object], int] | Exception],
+) -> HealthCheck:
+    """One course's task-list check, from the lists ``run_health_checks`` read once."""
+    list_details: list[dict[str, object]] = []
+    duration_ms = 0
+    for configured_title in dict.fromkeys([course.task_list, course.assessment_task_list]):
+        result = task_lists[configured_title]
+        if isinstance(result, Exception):
+            return HealthCheck(
+                key=f"tasks:{selected_id}",
+                label=f"{course.name} task list",
+                state=HealthState.ERROR,
+                summary=safe_exception_summary(result),
+                duration_ms=duration_ms,
+            )
+        item, elapsed_ms = result
+        list_details.append(dict(item))
+        duration_ms += elapsed_ms
+    return HealthCheck(
+        key=f"tasks:{selected_id}",
+        label=f"{course.name} task lists",
+        state=HealthState.HEALTHY,
+        summary=" · ".join(
+            f"'{item['title']}' readable ({item['task_count']} tasks)" for item in list_details
+        ),
+        duration_ms=duration_ms,
+        details={"course_id": selected_id, "task_lists": list_details},
+    )
+
+
 def run_health_checks(
     settings: ProjectSettings,
     course_id: str | None = None,
@@ -326,10 +363,10 @@ def run_health_checks(
         return checks
 
     GoogleTasksClient, create_course_source_adapter = _pipeline()
-    tasks_client = GoogleTasksClient(credentials)
     course_ids = [course_id] if course_id else sorted(settings.courses)
-    for selected_id in course_ids:
-        course = settings.course(selected_id)
+    courses = [(selected_id, settings.course(selected_id)) for selected_id in course_ids]
+
+    def source_check(selected_id: str, course: CourseSettings) -> HealthCheck:
         started = perf_counter()
         try:
             local_today = datetime.now(ZoneInfo(course.timezone)).date()
@@ -339,70 +376,64 @@ def run_health_checks(
                 target_week_start=monday_for(local_today),
                 capture_broker=capture_broker,
             ).capture(include_image=False)
-            checks.append(
-                HealthCheck(
-                    key=f"source:{selected_id}",
-                    label=f"{course.name} source",
-                    state=HealthState.HEALTHY,
-                    summary=(
-                        f"{capture.source_type.replace('_', ' ').title()} capture is readable · "
-                        f"{len(capture.blocks)} blocks."
-                    ),
-                    duration_ms=int((perf_counter() - started) * 1000),
-                    details={
-                        "course_id": selected_id,
-                        "source_type": capture.source_type,
-                        "resource_id": capture.resource_id,
-                        "page_id": capture.page_id,
-                    },
-                )
-            )
         except Exception as error:
-            checks.append(
-                HealthCheck(
-                    key=f"source:{selected_id}",
-                    label=f"{course.name} source",
-                    state=HealthState.ERROR,
-                    summary=safe_exception_summary(error),
-                    duration_ms=int((perf_counter() - started) * 1000),
-                )
+            return HealthCheck(
+                key=f"source:{selected_id}",
+                label=f"{course.name} source",
+                state=HealthState.ERROR,
+                summary=safe_exception_summary(error),
+                duration_ms=int((perf_counter() - started) * 1000),
             )
-        started = perf_counter()
-        try:
-            list_details: list[dict[str, object]] = []
-            for configured_title in dict.fromkeys(
-                [course.task_list, course.assessment_task_list]
-            ):
-                tasklist_id, tasklist_title = tasks_client.resolve_task_list(configured_title)
-                list_details.append(
-                    {
+        return HealthCheck(
+            key=f"source:{selected_id}",
+            label=f"{course.name} source",
+            state=HealthState.HEALTHY,
+            summary=(
+                f"{capture.source_type.replace('_', ' ').title()} capture is readable · "
+                f"{len(capture.blocks)} blocks."
+            ),
+            duration_ms=int((perf_counter() - started) * 1000),
+            details={
+                "course_id": selected_id,
+                "source_type": capture.source_type,
+                "resource_id": capture.resource_id,
+                "page_id": capture.page_id,
+            },
+        )
+
+    # Source checks crawl Canvas (or read a deck), which is slow and independent per
+    # course, so a few run at once. The Google Tasks client stays on this thread: its
+    # HTTP transport is not thread-safe, and the courses mostly share the same two lists,
+    # so each distinct list is resolved and read once while the captures run.
+    workers = min(MAX_PARALLEL_SOURCE_CHECKS, len(courses))
+    with ThreadPoolExecutor(max_workers=max(workers, 1)) as pool:
+        source_futures = [pool.submit(source_check, *item) for item in courses]
+        tasks_client = GoogleTasksClient(credentials)
+        task_lists: dict[str, tuple[dict[str, object], int] | Exception] = {}
+        for _selected_id, course in courses:
+            for configured_title in (course.task_list, course.assessment_task_list):
+                if configured_title in task_lists:
+                    continue
+                started = perf_counter()
+                try:
+                    tasklist_id, tasklist_title = tasks_client.resolve_task_list(
+                        configured_title
+                    )
+                    item: dict[str, object] = {
                         "title": tasklist_title,
                         "task_count": len(tasks_client.list_tasks(tasklist_id)),
                     }
-                )
-            checks.append(
-                HealthCheck(
-                    key=f"tasks:{selected_id}",
-                    label=f"{course.name} task lists",
-                    state=HealthState.HEALTHY,
-                    summary=" · ".join(
-                        f"'{item['title']}' readable ({item['task_count']} tasks)"
-                        for item in list_details
-                    ),
-                    duration_ms=int((perf_counter() - started) * 1000),
-                    details={"course_id": selected_id, "task_lists": list_details},
-                )
-            )
-        except Exception as error:
-            checks.append(
-                HealthCheck(
-                    key=f"tasks:{selected_id}",
-                    label=f"{course.name} task list",
-                    state=HealthState.ERROR,
-                    summary=safe_exception_summary(error),
-                    duration_ms=int((perf_counter() - started) * 1000),
-                )
-            )
+                    task_lists[configured_title] = (
+                        item,
+                        int((perf_counter() - started) * 1000),
+                    )
+                except Exception as error:
+                    task_lists[configured_title] = error
+        source_checks = [future.result() for future in source_futures]
+
+    for (selected_id, course), source in zip(courses, source_checks, strict=True):
+        checks.append(source)
+        checks.append(_task_list_check(selected_id, course, task_lists))
     checked_at = _now()
     for check in checks:
         check.details.setdefault("checked_at", checked_at.isoformat())

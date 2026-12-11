@@ -17,7 +17,7 @@ from typing import Any
 
 from canvas_task_sync.control_store import ControlStore, utc_now
 from canvas_task_sync.health import run_health_checks
-from canvas_task_sync.redaction import safe_exception_summary, sanitize
+from canvas_task_sync.redaction import safe_exception_summary
 from canvas_task_sync.sync_service import (
     CancellationToken,
     PreparedPlan,
@@ -29,6 +29,7 @@ from canvas_task_sync.sync_service import (
 )
 from canvas_task_sync.web_models import (
     EventLevel,
+    RunDetail,
     RunMode,
     RunStage,
     RunStatus,
@@ -69,20 +70,13 @@ class StoreProgressSink(ProgressSink):
         metadata: dict[str, Any] | None = None,
         duration_ms: int | None = None,
     ) -> None:
-        self.store.update_run(self.run_id, stage=stage)
-        if event_type == "action_applied" and metadata and metadata.get("action"):
-            run = self.store.get_run(self.run_id, include_events=False)
-            counts = dict(run.applied_counts) if run else {}
-            action = str(metadata["action"])
-            counts[action] = counts.get(action, 0) + 1
-            self.store.update_run(self.run_id, applied_counts_json=counts)
         self.store.add_event(
             self.run_id,
             stage=stage,
             event_type=event_type,
             message=message,
             level=level,
-            metadata=sanitize(metadata or {}),
+            metadata=metadata,
             duration_ms=duration_ms,
         )
         with self.notifier:
@@ -116,7 +110,7 @@ class RunExecutor:
         self._execute(run_id)
 
     def _execute(self, run_id: int) -> None:
-        run = self.store.get_run(run_id, include_events=False)
+        run = self.store.get_run_state(run_id)
         if run is None:
             return
         sink = StoreProgressSink(self.store, run_id, self._event_condition)
@@ -125,15 +119,15 @@ class RunExecutor:
             return
         try:
             if run.requested_mode == RunMode.HEALTH:
-                self._execute_health(run_id, sink)
-            elif run.plan_hash and run.plan is not None and run.status == RunStatus.QUEUED:
-                self._execute_apply(run_id, sink)
+                self._execute_health(run, sink)
+            elif run.plan_hash and run.status == RunStatus.QUEUED:
+                self._execute_apply(run_id, sink, plan_hash=run.plan_hash)
             else:
-                self._execute_preview(run_id, sink)
+                self._execute_preview(run, sink)
         except SyncCancelled:
             self._finish_cancelled(run_id, sink)
         except Exception as error:  # Boundaries turn provider-specific errors into safe run state.
-            current = self.store.get_run(run_id, include_events=False)
+            current = self.store.get_run_state(run_id)
             partial = bool(current and any(current.applied_counts.values()))
             status = RunStatus.FAILED_PARTIAL if partial else RunStatus.FAILED
             summary = safe_exception_summary(error)
@@ -157,7 +151,7 @@ class RunExecutor:
             self._notify()
 
     def _finish_scheduled_run(self, run_id: int) -> None:
-        run = self.store.get_run(run_id, include_events=False)
+        run = self.store.get_run_state(run_id)
         if run is None or run.schedule_id is None or run.status not in TERMINAL_STATUSES:
             return
         occurrence_status = {
@@ -181,10 +175,8 @@ class RunExecutor:
             details=details,
         )
 
-    def _execute_preview(self, run_id: int, sink: StoreProgressSink) -> None:
-        run = self.store.get_run(run_id, include_events=False)
-        if run is None:
-            return
+    def _execute_preview(self, run: RunDetail, sink: StoreProgressSink) -> None:
+        run_id = run.id
         self.store.mark_run_started(run_id, stage=RunStage.VALIDATE_CONFIGURATION)
         token = CancellationToken(lambda: self.store.cancellation_requested(run_id))
         prepared = self.service.prepare(
@@ -198,36 +190,36 @@ class RunExecutor:
             cancellation=token,
         )
         counts = action_counts(prepared.plan)
+        auto_apply = run.requested_mode == RunMode.AUTO_APPLY
+        can_be_approved = not auto_apply and run.test_rebase_week is None
         self.store.set_prepared_plan(
             run_id,
             plan=prepared.plan,
-            prepared_json=prepared.model_dump_json(),
+            prepared_json=prepared.model_dump_json() if can_be_approved else None,
             plan_hash=prepared.plan_hash,
             config_hash=prepared.config_hash,
             page_hash=prepared.page_hash,
             remote_hash=prepared.remote_hash,
             counts=counts,
+            status=RunStatus.APPLYING if auto_apply else RunStatus.AWAITING_APPROVAL,
+            stage=RunStage.REVALIDATE_PREVIEW if auto_apply else RunStage.COMPLETE,
+            finished_at=None if auto_apply else utc_now(),
         )
         # Informational items (missing mappings, past-due tasks, low-confidence
         # extractions, uncertain due dates) remain visible in the plan. Only real
         # conflicts make an otherwise healthy auto-apply run report "review needed".
         attention_count = _review_attention_count(counts)
-        if run.requested_mode == RunMode.AUTO_APPLY:
-            self.store.update_run(
-                run_id,
-                status=RunStatus.APPLYING,
-                stage=RunStage.REVALIDATE_PREVIEW,
-            )
+        if auto_apply:
             self._apply_prepared(run_id, prepared, sink, safe_subset=True)
             final_status = RunStatus.REVIEW_NEEDED if attention_count else RunStatus.SUCCEEDED
+            self.store.update_run(
+                run_id,
+                status=final_status,
+                stage=RunStage.COMPLETE,
+                finished_at=utc_now(),
+            )
         else:
             final_status = RunStatus.AWAITING_APPROVAL
-        self.store.update_run(
-            run_id,
-            status=final_status,
-            stage=RunStage.COMPLETE,
-            finished_at=utc_now(),
-        )
         sink.emit(
             RunStage.COMPLETE,
             "run_completed",
@@ -241,10 +233,8 @@ class RunExecutor:
             metadata={"status": final_status.value, "counts": counts},
         )
 
-    def _execute_health(self, run_id: int, sink: StoreProgressSink) -> None:
-        run = self.store.get_run(run_id, include_events=False)
-        if run is None:
-            return
+    def _execute_health(self, run: RunDetail, sink: StoreProgressSink) -> None:
+        run_id = run.id
         self.store.mark_run_started(run_id, stage=RunStage.HEALTH_CHECK)
         selected = None if run.course_id == "all" else run.course_id
         checks = run_health_checks(self.service.settings, selected)
@@ -281,11 +271,13 @@ class RunExecutor:
             metadata={"status": status.value, "counts": dict(counts)},
         )
 
-    def _execute_apply(self, run_id: int, sink: StoreProgressSink) -> None:
+    def _execute_apply(self, run_id: int, sink: StoreProgressSink, *, plan_hash: str) -> None:
         payload = self.store.prepared_json(run_id)
         if not payload:
             raise RuntimeError("The immutable preview snapshot is missing.")
         prepared = prepared_plan_from_json(payload)
+        if prepared.plan_hash != plan_hash:
+            raise RuntimeError("The immutable preview snapshot differs from the approved plan.")
         self.store.update_run(
             run_id,
             status=RunStatus.APPLYING,
@@ -338,7 +330,7 @@ class RunExecutor:
         self.store.update_run(run_id, applied_counts_json=result.applied_counts)
 
     def _finish_cancelled(self, run_id: int, sink: StoreProgressSink) -> None:
-        current = self.store.get_run(run_id, include_events=False)
+        current = self.store.get_run_state(run_id)
         if current and current.status == RunStatus.STALE:
             return
         self.store.update_run(

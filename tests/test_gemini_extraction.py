@@ -511,3 +511,61 @@ def test_unknown_anchor_is_recovered_only_from_unique_exact_evidence(
 
     assert [task.source_anchor for task in outcome.tasks] == ([expected] if expected else [])
     assert len(outcome.uncertain) == (0 if expected else 1)
+
+
+def test_unclear_due_relation_is_offered_only_through_course_instructions():
+    block = AgendaBlock(
+        anchor="canvas:chem:3",
+        element_id="chem:table:0",
+        kind="table_cell",
+        row_index=1,
+        row_label="M",
+        text="Unit 6 Lewis structures packet",
+    )
+    capture = SourceCapture(
+        source_key="canvas:chem:week:2026-11-30",
+        source_url="https://canvas.example/courses/chem",
+        source_type="canvas",
+        page_hash="c" * 64,
+        transcript=block.text,
+        blocks=[block],
+        selection={"week_start": "2026-11-30"},
+    )
+    course = CourseSettings.model_validate(
+        {
+            "name": "Chemistry",
+            "prefix": "CHEM",
+            "task_list": "School",
+            "ai_instructions": "put due date unclear if its unclear",
+            "source": {"type": "none", "extraction": {"mode": "text"}},
+            "canvas_course_id": "20611",
+        }
+    )
+    candidate = GeminiTaskCandidate(
+        source_anchor=block.anchor,
+        source_text=block.text,
+        row_label="M",
+        classification=TaskClassification.HOMEWORK,
+        action_kind=ActionKind.COMPLETE,
+        title="Lewis structures packet",
+        due_relation=DueRelation.UNCLEAR,
+        confidence=Confidence.HIGH,
+    )
+    backend = FakeBackend([[candidate]])
+
+    outcome = GeminiExtractor(backend).extract(capture, course)
+
+    prompt = backend.calls[0]["prompt"]
+    assert "due_relation=unclear only when the course-specific instructions" in prompt
+    assert "unclear" in GeminiTaskCandidate.model_json_schema()["$defs"]["DueRelation"]["enum"]
+    assert outcome.tasks[0].due_relation == DueRelation.UNCLEAR
+
+
+def test_prompt_says_learning_column_work_with_stated_timing_has_a_deadline(
+    spanish_capture, spanish_course, spanish_candidates
+):
+    backend = FakeBackend([spanish_candidates])
+    GeminiExtractor(backend).extract(spanish_capture, spanish_course)
+
+    prompt = backend.calls[0]["prompt"]
+    assert 'introduced by "Due:", has a deadline even in a learning-activities column' in prompt

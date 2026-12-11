@@ -6,10 +6,15 @@ import json
 import os
 import re
 from bisect import bisect_right
-from collections.abc import Callable, Iterable
-from dataclasses import dataclass, field
+from collections.abc import Callable, Iterable, Iterator
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
+from functools import cached_property
 from html.parser import HTMLParser
+from itertools import islice
+from queue import SimpleQueue
+from threading import local
 from typing import Any
 from urllib.parse import quote, urljoin, urlparse
 from zoneinfo import ZoneInfo
@@ -58,16 +63,18 @@ MONTHS = {
     "december": 12,
 }
 MONTH_PATTERN = "|".join(sorted(MONTHS, key=len, reverse=True))
+DATE_RANGE_SEPARATOR = r"(?:[-–—]+|to|through)"
 MONTH_DATE_RE = re.compile(
     rf"(?P<week>week\s+of\s+)?(?P<month>{MONTH_PATTERN})\.?\s+"
     r"(?P<day>\d{1,2})(?:st|nd|rd|th)?(?:,?\s*(?P<year>20\d{2}))?"
-    rf"(?P<range>\s*(?:-|–|—|to|through)\s*(?:(?:{MONTH_PATTERN})\.?\s+)?\d{{1,2}}(?:st|nd|rd|th)?)?",
+    rf"(?P<range>\s*{DATE_RANGE_SEPARATOR}\s*(?:(?:{MONTH_PATTERN})\.?\s+)?\d{{1,2}}"
+    r"(?:st|nd|rd|th)?)?",
     re.IGNORECASE,
 )
 NUMERIC_DATE_RE = re.compile(
     r"(?P<week>week\s+of\s+)?(?P<month>\d{1,2})[/-](?P<day>\d{1,2})"
     r"(?:[/-](?P<year>20\d{2}|\d{2}))?"
-    r"(?P<range>\s*(?:-|–|—|to|through)\s*\d{1,2}(?:[/-]\d{1,2})?)?",
+    rf"(?P<range>\s*{DATE_RANGE_SEPARATOR}\s*\d{{1,2}}(?:[/-]\d{{1,2}})?)?",
     re.IGNORECASE,
 )
 AGENDA_TERMS = (
@@ -135,6 +142,7 @@ THIS_WEEK_RE = re.compile(
 CANVAS_ASSIGNMENT_PATH_RE = re.compile(r"/courses/\d+/assignments/\d+(?:/|$)")
 # A page URL slug starts with a letter or digit, so "." and ".." never reach an API path.
 PAGE_SLUG_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.%-]{0,254}")
+MAX_DISCOVERY_WORKERS = 8
 # A course may embed a few published decks; each viewer page is fetched in full.
 MAX_EMBEDDED_DECKS = 3
 # A deck is a daily agenda only when several slides carry class-day headings.
@@ -266,6 +274,10 @@ class CanvasDocument:
     html_url: str
     context: str = ""
     updated_on: date | None = None
+
+    @cached_property
+    def parser(self) -> CanvasHtmlParser:
+        return _parse_html(self.body)
 
 
 def _candidate_date(month: int, day: int, year: int, target: date) -> date | None:
@@ -921,10 +933,10 @@ class AgendaWeekFacts:
     due_dates: tuple[date, ...]
 
 
-def _embedded_deck_ids(body: str) -> list[str]:
+def _embedded_deck_ids(parser: CanvasHtmlParser) -> list[str]:
     """Return published Slides decks embedded in Canvas HTML, in document order."""
     found: list[str] = []
-    for frame in _parse_html(body).root.descendants({"iframe"}):
+    for frame in parser.root.descendants({"iframe"}):
         deck_id = published_deck_id(frame.attrs.get("src", ""))
         if deck_id and deck_id not in found:
             found.append(deck_id)
@@ -956,6 +968,10 @@ class _DeckAgenda:
     deck: PublishedDeck
     document: CanvasDocument
     slides: list[tuple[PublishedSlide, SlideHeading]]
+
+    @property
+    def page_id(self) -> str:
+        return f"published_slides:{self.deck.published_id}"
 
 
 def _internal_api_url(value: str, base_url: str, course_id: str) -> str | None:
@@ -999,9 +1015,32 @@ class CanvasApiClient:
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.session = session or requests.Session()
+        self._owns_session = session is None
+        self._worker = local()
         self.session.headers.update(
             {"Authorization": f"Bearer {token}", "Accept": "application/json"}
         )
+
+    @contextlib.contextmanager
+    def discovery_pool(self) -> Iterator[ThreadPoolExecutor]:
+        worker_sessions: SimpleQueue[requests.Session] = SimpleQueue()
+
+        def initialize() -> None:
+            if self._owns_session:
+                # Keep connection reuse without sharing mutable Session state across workers.
+                session = requests.Session()
+                session.headers.update(self.session.headers)
+                self._worker.session = session
+                worker_sessions.put(session)
+
+        try:
+            with ThreadPoolExecutor(
+                max_workers=MAX_DISCOVERY_WORKERS, initializer=initialize
+            ) as executor:
+                yield executor
+        finally:
+            while not worker_sessions.empty():
+                worker_sessions.get_nowait().close()
 
     def _url(self, path_or_url: str) -> str:
         url = urljoin(f"{self.base_url}/", path_or_url)
@@ -1017,16 +1056,18 @@ class CanvasApiClient:
         return url
 
     def get(self, path_or_url: str, *, params: Any = None) -> Any:
-        response = self.session.get(self._url(path_or_url), params=params, timeout=30)
+        session = getattr(self._worker, "session", self.session)
+        response = session.get(self._url(path_or_url), params=params, timeout=30)
         response.raise_for_status()
         return response.json()
 
     def list(self, path_or_url: str, *, params: Any = None) -> list[dict[str, Any]]:
+        session = getattr(self._worker, "session", self.session)
         url = self._url(path_or_url)
         values: list[dict[str, Any]] = []
         current_params = params
         while url:
-            response = self.session.get(url, params=current_params, timeout=30)
+            response = session.get(url, params=current_params, timeout=30)
             response.raise_for_status()
             page = response.json()
             if not isinstance(page, list):
@@ -1052,6 +1093,7 @@ class CanvasAgendaSource:
         current_week_start: date | None = None,
         published_session: requests.Session | None = None,
         agenda_override: CanvasAgendaOverride | None = None,
+        preferred_page_id: str | None = None,
     ) -> None:
         resolved_base = (base_url or os.getenv("CANVAS_BASE_URL") or "").strip().rstrip("/")
         resolved_token = (
@@ -1068,6 +1110,7 @@ class CanvasAgendaSource:
         self.target_week_start = target_week_start
         self.timezone_name = timezone_name
         self.agenda_override = agenda_override
+        self.preferred_page_id = preferred_page_id
         local_today = datetime.now(ZoneInfo(timezone_name)).date()
         self.current_week_start = current_week_start or (
             local_today - timedelta(days=local_today.weekday())
@@ -1078,6 +1121,7 @@ class CanvasAgendaSource:
         # Published decks are public pages on docs.google.com. They are fetched with a separate,
         # credential-free session so the Canvas bearer token can never reach them.
         self._published_session = published_session
+        self._published_decks: dict[str, PublishedDeck] = {}
         self._module_items: dict[str, dict[str, Any]] = {}
         self._assignments: dict[str, dict[str, Any]] = {}
         self._quiz_assignments: dict[str, dict[str, Any]] = {}
@@ -1112,65 +1156,94 @@ class CanvasAgendaSource:
         return CanvasDocument(key, kind, title, body, html_url, context, updated_on)
 
     def _discover(self) -> tuple[list[CanvasDocument], list[str]]:
+        with self.client.discovery_pool() as executor:
+            documents, warnings = self._discover_documents(executor)
+        self.documents = documents
+        self.discovery_warnings = warnings
+        self.discovered = True
+        return documents, warnings
+
+    def _discover_documents(
+        self, executor: ThreadPoolExecutor
+    ) -> tuple[list[CanvasDocument], list[str]]:
         prefix = f"/api/v1/courses/{self.course_id}"
         documents: list[CanvasDocument] = []
         warnings: list[str] = []
         queued: list[tuple[str, str]] = []
         seen_endpoints: set[str] = set()
+        seen_documents: set[tuple[str, str]] = set()
+        payloads: dict[str, dict[str, Any]] = {}
 
         def add(payload: dict[str, Any], kind: str, context: str = "") -> None:
             document = self._document(payload, kind, context)
-            if document and all(
-                existing.key != document.key or existing.kind != document.kind
-                for existing in documents
-            ):
+            if document and (document.kind, document.key) not in seen_documents:
+                seen_documents.add((document.kind, document.key))
                 documents.append(document)
                 for link in _document_links(document.body, self.base_url, self.course_id):
                     queued.append((link, f"linked from {document.title}"))
 
-        def optional(label: str, callback: Any) -> Any:
+        def optional(
+            callback: Callable[..., Any], *args: Any, **kwargs: Any
+        ) -> tuple[Any, str | None]:
             try:
-                return callback()
+                return callback(*args, **kwargs), None
             except (requests.RequestException, ValueError, CanvasSourceError) as error:
-                warnings.append(f"{label}: {type(error).__name__}")
-                return None
+                return None, type(error).__name__
 
-        front = optional("front page", lambda: self.client.get(f"{prefix}/front_page"))
+        def record(label: str, result: tuple[Any, str | None]) -> Any:
+            value, error = result
+            if error is not None:
+                warnings.append(f"{label}: {error}")
+            return value
+
+        front_read = executor.submit(optional, self.client.get, f"{prefix}/front_page")
+        course_read = executor.submit(
+            optional, self.client.get, prefix, params=[("include[]", "syllabus_body")]
+        )
+        modules_read = executor.submit(
+            optional,
+            self.client.list,
+            f"{prefix}/modules",
+            params=[("include[]", "items"), ("per_page", 100)],
+        )
+        pages_read = executor.submit(
+            optional,
+            self.client.list,
+            f"{prefix}/pages",
+            params=[("include[]", "body"), ("per_page", 100)],
+        )
+        assignments_read = executor.submit(
+            optional, self.client.list, f"{prefix}/assignments", params={"per_page": 100}
+        )
+
+        # Only the caller processes results, in the original discovery and warning order.
+        front = record("front page", front_read.result())
         if isinstance(front, dict):
+            payloads[f"{prefix}/front_page"] = front
             add(front, "front_page")
 
-        course = optional(
-            "syllabus",
-            lambda: self.client.get(prefix, params=[("include[]", "syllabus_body")]),
-        )
+        course = record("syllabus", course_read.result())
         if isinstance(course, dict) and course.get("syllabus_body"):
             add(course, "syllabus")
 
-        modules = (
-            optional(
-                "modules",
-                lambda: self.client.list(
-                    f"{prefix}/modules",
-                    params=[("include[]", "items"), ("per_page", 100)],
-                ),
+        modules = record("modules", modules_read.result()) or []
+        module_reads = {
+            index: executor.submit(
+                optional,
+                self.client.list,
+                f"{prefix}/modules/{module.get('id')}/items",
+                params={"per_page": 100},
             )
-            or []
-        )
+            for index, module in enumerate(modules)
+            if not isinstance(module.get("items"), list)
+        }
         self.modules = []
-        for module in modules:
+        for index, module in enumerate(modules):
             module_context = str(module.get("name") or "")
             items = module.get("items")
-            if not isinstance(items, list):
-                module_id = module.get("id")
-                items = (
-                    optional(
-                        f"module {module.get('id')} items",
-                        lambda module_id=module_id: self.client.list(
-                            f"{prefix}/modules/{module_id}/items", params={"per_page": 100}
-                        ),
-                    )
-                    or []
-                )
+            if index in module_reads:
+                items = record(f"module {module.get('id')} items", module_reads[index].result())
+                items = items or []
             self.modules.append(
                 {
                     "id": str(module.get("id") or ""),
@@ -1191,54 +1264,55 @@ class CanvasAgendaSource:
                         (f"{prefix}/pages/{quote(str(item['page_url']), safe='')}", module_context)
                     )
 
-        pages = (
-            optional(
-                "pages",
-                lambda: self.client.list(f"{prefix}/pages", params={"per_page": 100}),
-            )
-            or []
-        )
+        pages = record("pages", pages_read.result()) or []
         for page in pages:
-            if page.get("body"):
-                add(page, "page")
-            elif page.get("url"):
-                queued.append(
-                    (
-                        f"{prefix}/pages/{quote(str(page['url']), safe='')}",
-                        str(page.get("title") or ""),
-                    )
-                )
+            if page.get("url"):
+                endpoint = f"{prefix}/pages/{quote(str(page['url']), safe='')}"
+                # A body from the listing stands in for the detail request at its queue position.
+                if str(page.get("body") or "").strip():
+                    payloads.setdefault(endpoint, page)
+                queued.append((endpoint, str(page.get("title") or "")))
 
-        assignments = (
-            optional(
-                "assignments",
-                lambda: self.client.list(f"{prefix}/assignments", params={"per_page": 100}),
-            )
-            or []
-        )
+        assignments = record("assignments", assignments_read.result()) or []
         for assignment in assignments:
             if assignment.get("id") is not None:
-                self._assignments[str(assignment["id"])] = assignment
+                assignment_id = str(assignment["id"])
+                self._assignments[assignment_id] = assignment
+                payloads[f"{prefix}/assignments/{assignment_id}"] = assignment
             if assignment.get("quiz_id") is not None:
                 self._quiz_assignments[str(assignment["quiz_id"])] = assignment
             if assignment.get("description"):
                 add(assignment, "assignment")
 
+        def pending(wave: list[tuple[str, str]]) -> Iterator[tuple[str, str]]:
+            for endpoint, context in wave:
+                normalized = _internal_api_url(endpoint, self.base_url, self.course_id)
+                if normalized and normalized not in seen_endpoints:
+                    seen_endpoints.add(normalized)
+                    yield normalized, context
+
         while queued and len(documents) < self.max_documents:
-            endpoint, context = queued.pop(0)
-            normalized = _internal_api_url(endpoint, self.base_url, self.course_id)
-            if not normalized or normalized in seen_endpoints:
-                continue
-            seen_endpoints.add(normalized)
-            payload = optional(
-                "linked Canvas content", lambda endpoint=normalized: self.client.get(endpoint)
-            )
-            if isinstance(payload, dict):
-                kind = "assignment" if "/assignments/" in normalized else "page"
-                add(payload, kind, context)
-        self.documents = documents
-        self.discovery_warnings = warnings
-        self.discovered = True
+            wave, queued = queued, []
+            endpoints = pending(wave)
+            # Each result could fill a slot. Read further only if deduplication, empty
+            # content, or a failed read leaves room, so the same warnings survive the cap.
+            while len(documents) < self.max_documents:
+                batch = list(islice(endpoints, self.max_documents - len(documents)))
+                if not batch:
+                    break
+                reads = {
+                    endpoint: executor.submit(optional, self.client.get, endpoint)
+                    for endpoint, _ in batch
+                    if endpoint not in payloads
+                }
+                for endpoint, context in batch:
+                    if endpoint in reads:
+                        payload = record("linked Canvas content", reads[endpoint].result())
+                    else:
+                        payload = payloads[endpoint]
+                    if isinstance(payload, dict):
+                        kind = "assignment" if "/assignments/" in endpoint else "page"
+                        add(payload, kind, context)
         return documents, warnings
 
     def ensure_discovered(self) -> None:
@@ -1250,11 +1324,22 @@ class CanvasAgendaSource:
     ) -> CanvasDocument | None:
         """Return one of this course's documents, from discovery or read from Canvas.
 
-        ``kind`` is ``front_page``, ``syllabus``, ``page`` (by URL slug), or ``assignment``
-        (by ID). Every request stays on this course's API paths; with ``fetch`` false, only
-        what discovery already read is searched.
+        Canvas API requests stay on this course's paths. With ``fetch`` false, only
+        discovery's inventory is searched. A published deck reference must be embedded
+        in a discovered document.
         """
         identifier = identifier.strip()
+        if kind == "published_slides":
+            if fetch:
+                self.ensure_discovered()
+            return next(
+                (
+                    replace(host, key=deck_id, kind=kind)
+                    for deck_id, host in self._embedded_decks(self.documents)
+                    if deck_id == identifier
+                ),
+                None,
+            )
         if kind == "page":
             if not PAGE_SLUG_RE.fullmatch(identifier):
                 return None
@@ -1417,7 +1502,21 @@ class CanvasAgendaSource:
         right one. It is deterministic: the same document and table always produce the same
         capture and page hash, which is what lets a preview be revalidated.
         """
-        parser = _parse_html(document.body)
+        if document.kind == "published_slides":
+            if table_number is not None:
+                raise CanvasAgendaNotFound("A published Slides deck has no agenda tables.")
+            deck_warnings: list[str] = []
+            agenda, notes = self._deck_agenda([(document.key, document)], deck_warnings)
+            if agenda is None:
+                raise CanvasAgendaNotFound(
+                    " ".join(notes) or f'"{document.title}" holds no daily Slides agenda.'
+                )
+            warnings = [
+                *self.discovery_warnings,
+                *(warning for warning in deck_warnings if warning not in self.discovery_warnings),
+            ]
+            return self._deck_capture(agenda, self.documents, warnings)
+        parser = document.parser
         week = self.target_week_start
         if table_number is not None:
             tables = _agenda_tables(parser)
@@ -1545,75 +1644,77 @@ class CanvasAgendaSource:
                 else 0
             )
             rank = (-priority, len(document.body), index)
-            for deck_id in _embedded_deck_ids(document.body):
+            for deck_id in _embedded_deck_ids(document.parser):
                 if deck_id not in hosts or rank < hosts[deck_id][0]:
                     hosts[deck_id] = (rank, document)
         ordered = sorted(hosts.items(), key=lambda item: (item[1][0][0], item[1][0][2]))
         return [(deck_id, document) for deck_id, (_, document) in ordered]
 
+    def published_deck(
+        self, deck_id: str, *, session: requests.Session | None = None
+    ) -> PublishedDeck:
+        """Get the parsed public deck for this source instance."""
+        if deck_id not in self._published_decks:
+            public_session = session if session is not None else self._published_session
+            if public_session is self.client.session:
+                raise PublishedSlidesError("The Canvas API session cannot read a published deck.")
+            self._published_decks[deck_id] = fetch_published_deck(deck_id, session=public_session)
+        return self._published_decks[deck_id]
+
     def _deck_agenda(
-        self, documents: list[CanvasDocument], warnings: list[str]
+        self, embedded: list[tuple[str, CanvasDocument]], warnings: list[str]
     ) -> tuple[_DeckAgenda | None, list[str]]:
         """Read the course's daily-agenda deck, if it embeds one, for the target week.
 
         Decks are read in agenda-likeness order until one proves to be a daily agenda (several
         slides with class-day headings); later decks are never fetched.
         """
-        embedded = self._embedded_decks(documents)
-        if not embedded:
-            return None, []
-
         notes: list[str] = []
         best: _DeckAgenda | None = None
         week_end = self.target_week_start + timedelta(days=6)
-        session = self._published_session or requests.Session()
-        try:
-            for deck_id, document in embedded[:MAX_EMBEDDED_DECKS]:
-                try:
-                    deck = fetch_published_deck(deck_id, session=session)
-                except PublishedSlidesError as error:
-                    warnings.append(f"published Slides deck in {document.title}: {error}")
-                    notes.append(
-                        f'The published Slides deck in "{document.title}" could not be read: '
-                        f"{error}"
-                    )
-                    continue
-                if deck.missing_slide_ids:
-                    warnings.append(
-                        f"published Slides deck in {document.title}: "
-                        f"{len(deck.missing_slide_ids)} slide(s) were not in the viewer page"
-                    )
-                dated = [
-                    (slide, heading)
-                    for slide in deck.slides
-                    if (heading := slide_heading(slide, self.target_week_start)) is not None
-                ]
-                if len(dated) < MIN_DATED_DECK_SLIDES:
-                    continue
-                in_week = sorted(
-                    (item for item in dated if overlaps_week(item[1], self.target_week_start)),
-                    key=lambda item: (item[1].start, item[1].end, item[0].position),
+        for deck_id, document in embedded[:MAX_EMBEDDED_DECKS]:
+            try:
+                deck = self.published_deck(deck_id)
+            except PublishedSlidesError as error:
+                warnings.append(f"published Slides deck in {document.title}: {error}")
+                notes.append(
+                    f'The published Slides deck in "{document.title}" could not be read: '
+                    f"{error}"
                 )
-                if not in_week:
-                    notes.append(
-                        f'The published Slides agenda in "{document.title}" has no slide dated '
-                        "in that week yet."
-                    )
-                    break
-                days = {
-                    value
-                    for _, heading in in_week
-                    for value in heading.dates
-                    if self.target_week_start <= value <= week_end
-                }
-                score = DECK_BASE_SCORE + min(
-                    DECK_MAX_COVERAGE_SCORE, DECK_SCORE_PER_DAY * len(days)
+                continue
+            if deck.missing_slide_ids:
+                warnings.append(
+                    f"published Slides deck in {document.title}: "
+                    f"{len(deck.missing_slide_ids)} slide(s) were not in the viewer page"
                 )
-                best = _DeckAgenda(score, deck, document, in_week)
+            dated = [
+                (slide, heading)
+                for slide in deck.slides
+                if (heading := slide_heading(slide, self.target_week_start)) is not None
+            ]
+            if len(dated) < MIN_DATED_DECK_SLIDES:
+                continue
+            in_week = sorted(
+                (item for item in dated if overlaps_week(item[1], self.target_week_start)),
+                key=lambda item: (item[1].start, item[1].end, item[0].position),
+            )
+            if not in_week:
+                notes.append(
+                    f'The published Slides agenda in "{document.title}" has no slide dated '
+                    "in that week yet."
+                )
                 break
-        finally:
-            if self._published_session is None:
-                session.close()
+            days = {
+                value
+                for _, heading in in_week
+                for value in heading.dates
+                if self.target_week_start <= value <= week_end
+            }
+            score = DECK_BASE_SCORE + min(
+                DECK_MAX_COVERAGE_SCORE, DECK_SCORE_PER_DAY * len(days)
+            )
+            best = _DeckAgenda(score, deck, document, in_week)
+            break
         return best, notes
 
     def _slide_links(
@@ -1644,7 +1745,7 @@ class CanvasAgendaSource:
         warnings: list[str],
     ) -> SourceCapture:
         deck = agenda.deck
-        element_id = f"published_slides:{deck.published_id}"
+        element_id = agenda.page_id
         blocks: list[AgendaBlock] = []
         for row_index, (slide, heading) in enumerate(agenda.slides):
             row_label = weekday_label(heading.dates)
@@ -1682,7 +1783,7 @@ class CanvasAgendaSource:
                         },
                     )
                 )
-        document_key = f"published_slides:{deck.published_id}"
+        document_key = agenda.page_id
         canonical = {
             "course_id": self.course_id,
             "week_start": self.target_week_start.isoformat(),
@@ -1942,8 +2043,12 @@ class CanvasAgendaSource:
             )
             ranked.append((score + min(40, sufficiency * 5), document, node, matched, parser))
         best_page = max(ranked, key=lambda item: item[0]) if ranked else None
-        deck_agenda, deck_notes = self._deck_agenda(documents, warnings)
-        if deck_agenda is not None and (best_page is None or deck_agenda.score >= best_page[0]):
+        deck_agenda, deck_notes = self._deck_agenda(self._embedded_decks(documents), warnings)
+        prefer_page = any(document.key == self.preferred_page_id for _, document, *_ in ranked)
+        if deck_agenda is not None and (
+            deck_agenda.page_id == self.preferred_page_id
+            or (not prefer_page and (best_page is None or deck_agenda.score >= best_page[0]))
+        ):
             return self._deck_capture(deck_agenda, documents, warnings)
         if best_page is None:
             raise CanvasAgendaNotFound(
