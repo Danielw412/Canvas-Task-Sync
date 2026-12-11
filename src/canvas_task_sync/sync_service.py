@@ -19,6 +19,7 @@ from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 from canvas_task_sync.agenda_verification import (
     VERIFIER_VERSION,
     VERIFYING_PROVIDERS,
+    AgendaStatus,
     AgendaVerification,
     AgendaVerificationError,
     AgendaVerifier,
@@ -296,6 +297,26 @@ def _canvas_week_source_key(course: CourseSettings, week_start: date) -> str | N
     return f"canvas:{course.canvas_course_id}:week:{week_start.isoformat()}"
 
 
+def _verified_agenda_page_id(payload: str | None) -> str | None:
+    """The capture ``page_id`` of the agenda a stored verification confirmed, if it names one.
+
+    Weeks synced before ``week_agendas`` existed have only this record of which agenda they
+    used; it keeps such a week on its agenda too.
+    """
+    if payload is None:
+        return None
+    try:
+        record = AgendaVerification.model_validate_json(payload)
+    except ValueError:
+        return None
+    reference = record.candidate
+    if record.status != AgendaStatus.VERIFIED or not record.uses_candidate or reference is None:
+        return None
+    if reference.kind == "published_slides":
+        return f"published_slides:{reference.id}" if reference.id else None
+    return reference.id or None
+
+
 def _is_course_task(title: str, prefix: str) -> bool:
     header = f"[{prefix}]".casefold()
     folded = title.casefold()
@@ -535,7 +556,13 @@ class SyncService:
         preferred_page_id: str | None = None
         if canvas_source_key is not None:
             with StateStore(settings.resolved_state_path, writable=False) as state:
-                preferred_page_id = state.week_agenda(course_id, canvas_source_key)
+                preferred_page_id = state.week_agenda(
+                    course_id, canvas_source_key
+                ) or _verified_agenda_page_id(
+                    state.latest_agenda_verification(
+                        course_id=course_id, source_key=canvas_source_key
+                    )
+                )
         source = self.source_factory(
             course,
             credentials,

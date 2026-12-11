@@ -1170,6 +1170,57 @@ def test_a_week_stays_on_the_agenda_its_first_applied_sync_used(tmp_path, spanis
     assert options[-1] == {}
 
 
+def test_a_week_verified_before_agendas_were_recorded_stays_on_its_agenda(
+    tmp_path, spanish_course
+):
+    from canvas_task_sync.agenda_verification import AgendaReference, AgendaVerification
+
+    def stored(kind, identifier, *, uses_candidate=True) -> str:
+        return AgendaVerification(
+            status="verified",
+            agent_status="verified",
+            provider="claude",
+            provider_label="Claude",
+            model="claude-sonnet-5-5",
+            agent_key="claude:claude-sonnet-5-5|effort:high",
+            course_id="physics",
+            source_key="canvas:11126:week:2026-08-24",
+            target_week_start=VERIFY_WEEK,
+            fingerprint="candidate:old",
+            candidate=AgendaReference(kind=kind, id=identifier),
+            uses_candidate=uses_candidate,
+        ).model_dump_json(exclude={"cached"})
+
+    body = _table("Week of August 24", "Start Unit 3 lab")
+    service, _canvas, _counter, options, _gemini = _verifying_service(
+        tmp_path, spanish_course, body, [], provider="gemini"
+    )
+    key = {
+        "course_id": "physics",
+        "source_key": "canvas:11126:week:2026-08-24",
+        "verifier_version": "agenda-verifier-v1",
+        "agent_key": "claude:claude-sonnet-5-5|effort:high",
+    }
+    with StateStore(service.settings.resolved_state_path, writable=True) as state:
+        state.cache_agenda_verification(
+            **key,
+            fingerprint="candidate:old",
+            verification_json=stored("published_slides", "2PACX-x"),
+        )
+    _prepare(service)
+    assert options[-1] == {"preferred_page_id": "published_slides:2PACX-x"}
+
+    # A verdict that did not confirm discovery's own choice names no agenda to stay on.
+    with StateStore(service.settings.resolved_state_path, writable=True) as state:
+        state.cache_agenda_verification(
+            **key,
+            fingerprint="candidate:newer",
+            verification_json=stored("page", "weekly-agenda", uses_candidate=False),
+        )
+    _prepare(service)
+    assert options[-1] == {}
+
+
 def test_a_rejected_agenda_with_no_fallback_is_remembered_once_state_exists(
     tmp_path, spanish_course
 ):

@@ -411,24 +411,25 @@ class StateStore:
         *,
         course_id: str,
         source_key: str,
-        verifier_version: str,
-        agent_key: str,
+        verifier_version: str | None = None,
+        agent_key: str | None = None,
     ) -> str | None:
         """The most recently stored verification of this week's agenda, whatever it saw.
 
         The caller decides whether it still applies; an exact match on the discovery result
-        is ``cached_agenda_verification``.
+        is ``cached_agenda_verification``. Without a version or agent, any agent's counts.
         """
         try:
             row = self.connection.execute(
                 """
                 SELECT verification_json FROM agenda_verification_cache
                  WHERE course_id = ? AND source_key = ?
-                   AND verifier_version = ? AND agent_key = ?
+                   AND (? IS NULL OR verifier_version = ?)
+                   AND (? IS NULL OR agent_key = ?)
                  ORDER BY updated_at DESC, rowid DESC
                  LIMIT 1
                 """,
-                (course_id, source_key, verifier_version, agent_key),
+                (course_id, source_key, verifier_version, verifier_version, agent_key, agent_key),
             ).fetchone()
         except sqlite3.OperationalError:
             return None
