@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 from datetime import date
+from threading import Barrier, Event
 from urllib.parse import urlparse
 
 import pytest
+import requests
 
 from canvas_task_sync.configuration import CanvasAgendaOverride, CourseSettings
 from canvas_task_sync.gemini import build_prompt
@@ -26,6 +28,7 @@ from canvas_task_sync.sources.canvas import (
     CanvasAgendaNotFound,
     CanvasAgendaOverrideError,
     CanvasAgendaSource,
+    find_week_matches,
     week_match_score,
 )
 from canvas_task_sync.week import selected_week_start
@@ -144,6 +147,40 @@ def physics_agenda_table(week_start: str, monday_text: str, friday_text: str) ->
 def test_week_matching_accepts_date_variations_and_ignores_end_date_typos(heading):
     text = f"{heading} Learning Activities Assignments Monday Tuesday"
     assert week_match_score(text, TARGET_WEEK) >= 100
+
+
+@pytest.mark.parametrize("heading", ["November 4--November 6", "Week of 11/4---11/6"])
+def test_dashed_range_above_an_agenda_table_provides_week_evidence(heading):
+    week = date(2026, 11, 2)
+    table_heading = date(2026, 11, 4)
+    matches = find_week_matches(heading, week)
+    assert [(match.start, match.matched_text, match.heading) for match in matches] == [
+        (table_heading, heading, True)
+    ]
+
+    prefix = "/api/v1/courses/123"
+    session = FakeSession(
+        {
+            f"{prefix}/front_page": {"url": "home", "body": agenda_html(heading)},
+            prefix: {},
+            f"{prefix}/modules": [],
+            f"{prefix}/pages": [],
+            f"{prefix}/assignments": [],
+        }
+    )
+    source = CanvasAgendaSource(
+        course_id="123",
+        target_week_start=week,
+        base_url="https://canvas.example",
+        token="test-token",
+        session=session,
+    )
+    candidate = source.capture(include_image=False)
+    assert source.week_facts(candidate).heading_dates == (table_heading,)
+
+    table_only = source.capture_document(source.documents[0], table_number=1)
+    assert heading not in table_only.transcript
+    assert source.week_facts(table_only).heading_dates == (table_heading,)
 
 
 def test_week_selection_resolves_previous_current_and_next_mondays():
@@ -386,6 +423,142 @@ def test_canvas_discovery_follows_internal_page_links_without_following_external
     assert all("docs.google.com" not in call for call in session.calls)
     assignment_blocks = [block for block in capture.blocks if block.role.value == "assignments"]
     assert any(block.row_label == "M" for block in assignment_blocks)
+
+
+@pytest.mark.parametrize("include_bodies", [False, True])
+def test_discovery_reads_in_parallel_and_applies_results_in_original_order(include_bodies):
+    prefix = "/api/v1/courses/123"
+
+    def link(endpoint):
+        return f'<a href="{prefix}/{endpoint}">{endpoint}</a>'
+
+    shared = {
+        "url": "shared",
+        "title": "Shared page",
+        "body": link("pages/nested") + link("pages/follow-up"),
+    }
+    module_page = {"url": "module", "title": "Module page", "body": "<p>Lab safety</p>"}
+    list_page = {"url": "listed", "title": "Listed only", "body": "<p>Classroom rules</p>"}
+    routes = {
+        f"{prefix}/front_page": {
+            "url": "home",
+            "title": "Home",
+            "body": link("pages/shared") + link("assignments/42") + link("pages/first-error"),
+        },
+        prefix: {"id": 123, "name": "Syllabus", "syllabus_body": link("pages/second-error")},
+        f"{prefix}/modules": [
+            {"id": 8, "name": "Read fails"},
+            {
+                "id": 9,
+                "name": "Week 1",
+                "items": [
+                    {"type": "Page", "page_url": "shared"},
+                    {"type": "Page", "page_url": "module"},
+                ],
+            },
+        ],
+        f"{prefix}/pages": [
+            page
+            if include_bodies and page is not module_page
+            else {key: value for key, value in page.items() if key != "body"}
+            for page in (shared, module_page, list_page)
+        ],
+        f"{prefix}/assignments": [
+            {"id": 42, "name": "Practice", "description": link("pages/nested")}
+        ],
+        f"{prefix}/pages/shared": shared,
+        f"{prefix}/pages/module": module_page,
+        f"{prefix}/pages/listed": list_page,
+        f"{prefix}/pages/nested": {"url": "nested", "title": "Notes", "body": "<p>Notes</p>"},
+        f"{prefix}/pages/follow-up": {
+            "url": "follow-up",
+            "title": "Follow-up",
+            "body": "<p>More notes</p>",
+        },
+    }
+    first_reads = set(list(routes)[:5])
+    ready = Barrier(len(first_reads), timeout=5)
+    second_error = Event()
+
+    class DiscoverySession(FakeSession):
+        def get(self, url, *, params=None, timeout=None):
+            path = urlparse(url).path
+            if path in first_reads:
+                ready.wait()
+            if path == f"{prefix}/pages":
+                assert ("include[]", "body") in params
+            if path == f"{prefix}/modules/8/items":
+                raise ValueError("bad JSON")
+            if path == f"{prefix}/pages/first-error":
+                assert second_error.wait(5), "Queue requests should run concurrently"
+                raise requests.HTTPError("not found")
+            if path == f"{prefix}/pages/second-error":
+                second_error.set()
+                raise requests.ConnectionError("unreachable")
+            return super().get(url, params=params, timeout=timeout)
+
+    session = DiscoverySession(routes)
+    source = CanvasAgendaSource(
+        course_id="123",
+        target_week_start=TARGET_WEEK,
+        base_url="https://canvas.example",
+        token="test-token",
+        session=session,
+    )
+    source.ensure_discovered()
+
+    assert [(doc.kind, doc.key, doc.context) for doc in source.documents] == [
+        ("front_page", "home", ""),
+        ("syllabus", "123", ""),
+        ("assignment", "42", ""),
+        ("page", "shared", "linked from Home"),
+        ("page", "module", "Week 1"),
+        ("page", "listed", "Listed only"),
+        ("page", "nested", "linked from Practice"),
+        ("page", "follow-up", "linked from Shared page"),
+    ]
+    assert source.discovery_warnings == [
+        "module 8 items: ValueError",
+        "linked Canvas content: HTTPError",
+        "linked Canvas content: ConnectionError",
+    ]
+    assert source.inventory_fingerprint() == (
+        "03e9b1535c70e547ddd98929c18134f5b5040ccf58284be60c0653d35bd33fb8"
+    )
+    assert session.calls.count(f"{prefix}/pages/shared") == int(not include_bodies)
+    assert session.calls.count(f"{prefix}/pages/listed") == int(not include_bodies)
+    assert session.calls.count(f"{prefix}/pages/module") == 1
+    assert session.calls.count(f"{prefix}/pages/nested") == 1
+    assert f"{prefix}/assignments/42" not in session.calls
+
+
+def test_discovery_stops_reading_queued_content_at_the_document_cap():
+    prefix = "/api/v1/courses/123"
+    first_page = {"url": "first", "title": "First", "body": "<p>Course content</p>"}
+    session = FakeSession(
+        {
+            f"{prefix}/front_page": {"url": "home", "body": "<p>Home</p>"},
+            prefix: {},
+            f"{prefix}/modules": [],
+            f"{prefix}/pages": [{"url": "first"}, {"url": "beyond-the-cap"}],
+            f"{prefix}/assignments": [],
+            f"{prefix}/pages/first": first_page,
+        }
+    )
+    source = CanvasAgendaSource(
+        course_id="123",
+        target_week_start=TARGET_WEEK,
+        base_url="https://canvas.example",
+        token="test-token",
+        session=session,
+        max_documents=2,
+    )
+
+    source.ensure_discovered()
+
+    assert [doc.key for doc in source.documents] == ["home", "first"]
+    assert not source.discovery_warnings
+    assert f"{prefix}/pages/beyond-the-cap" not in session.calls
 
 
 def test_canvas_discovery_uses_module_week_context_for_a_linked_undated_agenda():
@@ -986,7 +1159,7 @@ def test_temporary_override_guard_failure_does_not_silently_use_configured_fallb
         source.capture(include_image=False)
 
 
-def test_course_source_factory_passes_only_this_courses_override():
+def test_course_source_factory_passes_override_and_preferred_page():
     course = CourseSettings(
         name="Any course",
         prefix="COURSE",
@@ -1000,11 +1173,15 @@ def test_course_source_factory_passes_only_this_courses_override():
     from unittest.mock import patch
 
     with patch.dict(os.environ, {"CANVAS_TOKEN": "test-token"}):
-        source = create_course_source_adapter(course, object(), target_week_start=OVERRIDE_WEEK)
+        source = create_course_source_adapter(
+            course, object(), target_week_start=OVERRIDE_WEEK, preferred_page_id="weekly-agenda"
+        )
         assert source._primary().agenda_override == course.canvas_agenda_override
+        assert source._primary().preferred_page_id == "weekly-agenda"
         course.canvas_agenda_override = None
         normal = create_course_source_adapter(course, object(), target_week_start=OVERRIDE_WEEK)
         assert normal._primary().agenda_override is None
+        assert normal._primary().preferred_page_id is None
 
 
 def test_incidental_date_in_an_older_week_table_does_not_claim_the_next_week():
