@@ -8,8 +8,9 @@ import re
 from bisect import bisect_right
 from collections.abc import Callable, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import UTC, date, datetime, timedelta
+from functools import cached_property
 from html.parser import HTMLParser
 from itertools import islice
 from queue import SimpleQueue
@@ -62,16 +63,18 @@ MONTHS = {
     "december": 12,
 }
 MONTH_PATTERN = "|".join(sorted(MONTHS, key=len, reverse=True))
+DATE_RANGE_SEPARATOR = r"(?:[-–—]+|to|through)"
 MONTH_DATE_RE = re.compile(
     rf"(?P<week>week\s+of\s+)?(?P<month>{MONTH_PATTERN})\.?\s+"
     r"(?P<day>\d{1,2})(?:st|nd|rd|th)?(?:,?\s*(?P<year>20\d{2}))?"
-    rf"(?P<range>\s*(?:-|–|—|to|through)\s*(?:(?:{MONTH_PATTERN})\.?\s+)?\d{{1,2}}(?:st|nd|rd|th)?)?",
+    rf"(?P<range>\s*{DATE_RANGE_SEPARATOR}\s*(?:(?:{MONTH_PATTERN})\.?\s+)?\d{{1,2}}"
+    r"(?:st|nd|rd|th)?)?",
     re.IGNORECASE,
 )
 NUMERIC_DATE_RE = re.compile(
     r"(?P<week>week\s+of\s+)?(?P<month>\d{1,2})[/-](?P<day>\d{1,2})"
     r"(?:[/-](?P<year>20\d{2}|\d{2}))?"
-    r"(?P<range>\s*(?:-|–|—|to|through)\s*\d{1,2}(?:[/-]\d{1,2})?)?",
+    rf"(?P<range>\s*{DATE_RANGE_SEPARATOR}\s*\d{{1,2}}(?:[/-]\d{{1,2}})?)?",
     re.IGNORECASE,
 )
 AGENDA_TERMS = (
@@ -271,6 +274,10 @@ class CanvasDocument:
     html_url: str
     context: str = ""
     updated_on: date | None = None
+
+    @cached_property
+    def parser(self) -> CanvasHtmlParser:
+        return _parse_html(self.body)
 
 
 def _candidate_date(month: int, day: int, year: int, target: date) -> date | None:
@@ -926,10 +933,10 @@ class AgendaWeekFacts:
     due_dates: tuple[date, ...]
 
 
-def _embedded_deck_ids(body: str) -> list[str]:
+def _embedded_deck_ids(parser: CanvasHtmlParser) -> list[str]:
     """Return published Slides decks embedded in Canvas HTML, in document order."""
     found: list[str] = []
-    for frame in _parse_html(body).root.descendants({"iframe"}):
+    for frame in parser.root.descendants({"iframe"}):
         deck_id = published_deck_id(frame.attrs.get("src", ""))
         if deck_id and deck_id not in found:
             found.append(deck_id)
@@ -961,6 +968,10 @@ class _DeckAgenda:
     deck: PublishedDeck
     document: CanvasDocument
     slides: list[tuple[PublishedSlide, SlideHeading]]
+
+    @property
+    def page_id(self) -> str:
+        return f"published_slides:{self.deck.published_id}"
 
 
 def _internal_api_url(value: str, base_url: str, course_id: str) -> str | None:
@@ -1082,6 +1093,7 @@ class CanvasAgendaSource:
         current_week_start: date | None = None,
         published_session: requests.Session | None = None,
         agenda_override: CanvasAgendaOverride | None = None,
+        preferred_page_id: str | None = None,
     ) -> None:
         resolved_base = (base_url or os.getenv("CANVAS_BASE_URL") or "").strip().rstrip("/")
         resolved_token = (
@@ -1098,6 +1110,7 @@ class CanvasAgendaSource:
         self.target_week_start = target_week_start
         self.timezone_name = timezone_name
         self.agenda_override = agenda_override
+        self.preferred_page_id = preferred_page_id
         local_today = datetime.now(ZoneInfo(timezone_name)).date()
         self.current_week_start = current_week_start or (
             local_today - timedelta(days=local_today.weekday())
@@ -1108,6 +1121,7 @@ class CanvasAgendaSource:
         # Published decks are public pages on docs.google.com. They are fetched with a separate,
         # credential-free session so the Canvas bearer token can never reach them.
         self._published_session = published_session
+        self._published_decks: dict[str, PublishedDeck] = {}
         self._module_items: dict[str, dict[str, Any]] = {}
         self._assignments: dict[str, dict[str, Any]] = {}
         self._quiz_assignments: dict[str, dict[str, Any]] = {}
@@ -1310,11 +1324,22 @@ class CanvasAgendaSource:
     ) -> CanvasDocument | None:
         """Return one of this course's documents, from discovery or read from Canvas.
 
-        ``kind`` is ``front_page``, ``syllabus``, ``page`` (by URL slug), or ``assignment``
-        (by ID). Every request stays on this course's API paths; with ``fetch`` false, only
-        what discovery already read is searched.
+        Canvas API requests stay on this course's paths. With ``fetch`` false, only
+        discovery's inventory is searched. A published deck reference must be embedded
+        in a discovered document.
         """
         identifier = identifier.strip()
+        if kind == "published_slides":
+            if fetch:
+                self.ensure_discovered()
+            return next(
+                (
+                    replace(host, key=deck_id, kind=kind)
+                    for deck_id, host in self._embedded_decks(self.documents)
+                    if deck_id == identifier
+                ),
+                None,
+            )
         if kind == "page":
             if not PAGE_SLUG_RE.fullmatch(identifier):
                 return None
@@ -1477,7 +1502,21 @@ class CanvasAgendaSource:
         right one. It is deterministic: the same document and table always produce the same
         capture and page hash, which is what lets a preview be revalidated.
         """
-        parser = _parse_html(document.body)
+        if document.kind == "published_slides":
+            if table_number is not None:
+                raise CanvasAgendaNotFound("A published Slides deck has no agenda tables.")
+            deck_warnings: list[str] = []
+            agenda, notes = self._deck_agenda([(document.key, document)], deck_warnings)
+            if agenda is None:
+                raise CanvasAgendaNotFound(
+                    " ".join(notes) or f'"{document.title}" holds no daily Slides agenda.'
+                )
+            warnings = [
+                *self.discovery_warnings,
+                *(warning for warning in deck_warnings if warning not in self.discovery_warnings),
+            ]
+            return self._deck_capture(agenda, self.documents, warnings)
+        parser = document.parser
         week = self.target_week_start
         if table_number is not None:
             tables = _agenda_tables(parser)
@@ -1605,75 +1644,77 @@ class CanvasAgendaSource:
                 else 0
             )
             rank = (-priority, len(document.body), index)
-            for deck_id in _embedded_deck_ids(document.body):
+            for deck_id in _embedded_deck_ids(document.parser):
                 if deck_id not in hosts or rank < hosts[deck_id][0]:
                     hosts[deck_id] = (rank, document)
         ordered = sorted(hosts.items(), key=lambda item: (item[1][0][0], item[1][0][2]))
         return [(deck_id, document) for deck_id, (_, document) in ordered]
 
+    def published_deck(
+        self, deck_id: str, *, session: requests.Session | None = None
+    ) -> PublishedDeck:
+        """Get the parsed public deck for this source instance."""
+        if deck_id not in self._published_decks:
+            public_session = session if session is not None else self._published_session
+            if public_session is self.client.session:
+                raise PublishedSlidesError("The Canvas API session cannot read a published deck.")
+            self._published_decks[deck_id] = fetch_published_deck(deck_id, session=public_session)
+        return self._published_decks[deck_id]
+
     def _deck_agenda(
-        self, documents: list[CanvasDocument], warnings: list[str]
+        self, embedded: list[tuple[str, CanvasDocument]], warnings: list[str]
     ) -> tuple[_DeckAgenda | None, list[str]]:
         """Read the course's daily-agenda deck, if it embeds one, for the target week.
 
         Decks are read in agenda-likeness order until one proves to be a daily agenda (several
         slides with class-day headings); later decks are never fetched.
         """
-        embedded = self._embedded_decks(documents)
-        if not embedded:
-            return None, []
-
         notes: list[str] = []
         best: _DeckAgenda | None = None
         week_end = self.target_week_start + timedelta(days=6)
-        session = self._published_session or requests.Session()
-        try:
-            for deck_id, document in embedded[:MAX_EMBEDDED_DECKS]:
-                try:
-                    deck = fetch_published_deck(deck_id, session=session)
-                except PublishedSlidesError as error:
-                    warnings.append(f"published Slides deck in {document.title}: {error}")
-                    notes.append(
-                        f'The published Slides deck in "{document.title}" could not be read: '
-                        f"{error}"
-                    )
-                    continue
-                if deck.missing_slide_ids:
-                    warnings.append(
-                        f"published Slides deck in {document.title}: "
-                        f"{len(deck.missing_slide_ids)} slide(s) were not in the viewer page"
-                    )
-                dated = [
-                    (slide, heading)
-                    for slide in deck.slides
-                    if (heading := slide_heading(slide, self.target_week_start)) is not None
-                ]
-                if len(dated) < MIN_DATED_DECK_SLIDES:
-                    continue
-                in_week = sorted(
-                    (item for item in dated if overlaps_week(item[1], self.target_week_start)),
-                    key=lambda item: (item[1].start, item[1].end, item[0].position),
+        for deck_id, document in embedded[:MAX_EMBEDDED_DECKS]:
+            try:
+                deck = self.published_deck(deck_id)
+            except PublishedSlidesError as error:
+                warnings.append(f"published Slides deck in {document.title}: {error}")
+                notes.append(
+                    f'The published Slides deck in "{document.title}" could not be read: '
+                    f"{error}"
                 )
-                if not in_week:
-                    notes.append(
-                        f'The published Slides agenda in "{document.title}" has no slide dated '
-                        "in that week yet."
-                    )
-                    break
-                days = {
-                    value
-                    for _, heading in in_week
-                    for value in heading.dates
-                    if self.target_week_start <= value <= week_end
-                }
-                score = DECK_BASE_SCORE + min(
-                    DECK_MAX_COVERAGE_SCORE, DECK_SCORE_PER_DAY * len(days)
+                continue
+            if deck.missing_slide_ids:
+                warnings.append(
+                    f"published Slides deck in {document.title}: "
+                    f"{len(deck.missing_slide_ids)} slide(s) were not in the viewer page"
                 )
-                best = _DeckAgenda(score, deck, document, in_week)
+            dated = [
+                (slide, heading)
+                for slide in deck.slides
+                if (heading := slide_heading(slide, self.target_week_start)) is not None
+            ]
+            if len(dated) < MIN_DATED_DECK_SLIDES:
+                continue
+            in_week = sorted(
+                (item for item in dated if overlaps_week(item[1], self.target_week_start)),
+                key=lambda item: (item[1].start, item[1].end, item[0].position),
+            )
+            if not in_week:
+                notes.append(
+                    f'The published Slides agenda in "{document.title}" has no slide dated '
+                    "in that week yet."
+                )
                 break
-        finally:
-            if self._published_session is None:
-                session.close()
+            days = {
+                value
+                for _, heading in in_week
+                for value in heading.dates
+                if self.target_week_start <= value <= week_end
+            }
+            score = DECK_BASE_SCORE + min(
+                DECK_MAX_COVERAGE_SCORE, DECK_SCORE_PER_DAY * len(days)
+            )
+            best = _DeckAgenda(score, deck, document, in_week)
+            break
         return best, notes
 
     def _slide_links(
@@ -1704,7 +1745,7 @@ class CanvasAgendaSource:
         warnings: list[str],
     ) -> SourceCapture:
         deck = agenda.deck
-        element_id = f"published_slides:{deck.published_id}"
+        element_id = agenda.page_id
         blocks: list[AgendaBlock] = []
         for row_index, (slide, heading) in enumerate(agenda.slides):
             row_label = weekday_label(heading.dates)
@@ -1742,7 +1783,7 @@ class CanvasAgendaSource:
                         },
                     )
                 )
-        document_key = f"published_slides:{deck.published_id}"
+        document_key = agenda.page_id
         canonical = {
             "course_id": self.course_id,
             "week_start": self.target_week_start.isoformat(),
@@ -2002,8 +2043,12 @@ class CanvasAgendaSource:
             )
             ranked.append((score + min(40, sufficiency * 5), document, node, matched, parser))
         best_page = max(ranked, key=lambda item: item[0]) if ranked else None
-        deck_agenda, deck_notes = self._deck_agenda(documents, warnings)
-        if deck_agenda is not None and (best_page is None or deck_agenda.score >= best_page[0]):
+        deck_agenda, deck_notes = self._deck_agenda(self._embedded_decks(documents), warnings)
+        prefer_page = any(document.key == self.preferred_page_id for _, document, *_ in ranked)
+        if deck_agenda is not None and (
+            deck_agenda.page_id == self.preferred_page_id
+            or (not prefer_page and (best_page is None or deck_agenda.score >= best_page[0]))
+        ):
             return self._deck_capture(deck_agenda, documents, warnings)
         if best_page is None:
             raise CanvasAgendaNotFound(

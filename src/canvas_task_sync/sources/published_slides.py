@@ -318,7 +318,17 @@ def fetch_published_deck(
 ) -> PublishedDeck:
     """Fetch the public viewer page. The session must never carry school credentials."""
     url = viewer_url(published_id)
-    client = session or requests.Session()
+    if session is not None:
+        html = _fetch_viewer_html(url, session, max_bytes)
+    else:
+        with requests.Session() as client:
+            # A public viewer needs no implicit credentials from netrc.
+            client.trust_env = False
+            html = _fetch_viewer_html(url, client, max_bytes)
+    return parse_viewer_html(html, published_id)
+
+
+def _fetch_viewer_html(url: str, client: requests.Session, max_bytes: int) -> str:
     try:
         # A published deck answers directly. A redirect means it is unpublished or needs a
         # sign-in, and following it would only lead to an account page.
@@ -353,8 +363,7 @@ def fetch_published_deck(
         ) from error
     finally:
         response.close()
-    html = b"".join(chunks).decode(response.encoding or "utf-8", errors="replace")
-    return parse_viewer_html(html, published_id)
+    return b"".join(chunks).decode(response.encoding or "utf-8", errors="replace")
 
 
 def _nearest_year_date(month: int, day: int, reference: date) -> date | None:

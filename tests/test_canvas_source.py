@@ -28,6 +28,7 @@ from canvas_task_sync.sources.canvas import (
     CanvasAgendaNotFound,
     CanvasAgendaOverrideError,
     CanvasAgendaSource,
+    find_week_matches,
     week_match_score,
 )
 from canvas_task_sync.week import selected_week_start
@@ -146,6 +147,40 @@ def physics_agenda_table(week_start: str, monday_text: str, friday_text: str) ->
 def test_week_matching_accepts_date_variations_and_ignores_end_date_typos(heading):
     text = f"{heading} Learning Activities Assignments Monday Tuesday"
     assert week_match_score(text, TARGET_WEEK) >= 100
+
+
+@pytest.mark.parametrize("heading", ["November 4--November 6", "Week of 11/4---11/6"])
+def test_dashed_range_above_an_agenda_table_provides_week_evidence(heading):
+    week = date(2026, 11, 2)
+    table_heading = date(2026, 11, 4)
+    matches = find_week_matches(heading, week)
+    assert [(match.start, match.matched_text, match.heading) for match in matches] == [
+        (table_heading, heading, True)
+    ]
+
+    prefix = "/api/v1/courses/123"
+    session = FakeSession(
+        {
+            f"{prefix}/front_page": {"url": "home", "body": agenda_html(heading)},
+            prefix: {},
+            f"{prefix}/modules": [],
+            f"{prefix}/pages": [],
+            f"{prefix}/assignments": [],
+        }
+    )
+    source = CanvasAgendaSource(
+        course_id="123",
+        target_week_start=week,
+        base_url="https://canvas.example",
+        token="test-token",
+        session=session,
+    )
+    candidate = source.capture(include_image=False)
+    assert source.week_facts(candidate).heading_dates == (table_heading,)
+
+    table_only = source.capture_document(source.documents[0], table_number=1)
+    assert heading not in table_only.transcript
+    assert source.week_facts(table_only).heading_dates == (table_heading,)
 
 
 def test_week_selection_resolves_previous_current_and_next_mondays():
@@ -1124,7 +1159,7 @@ def test_temporary_override_guard_failure_does_not_silently_use_configured_fallb
         source.capture(include_image=False)
 
 
-def test_course_source_factory_passes_only_this_courses_override():
+def test_course_source_factory_passes_override_and_preferred_page():
     course = CourseSettings(
         name="Any course",
         prefix="COURSE",
@@ -1138,11 +1173,15 @@ def test_course_source_factory_passes_only_this_courses_override():
     from unittest.mock import patch
 
     with patch.dict(os.environ, {"CANVAS_TOKEN": "test-token"}):
-        source = create_course_source_adapter(course, object(), target_week_start=OVERRIDE_WEEK)
+        source = create_course_source_adapter(
+            course, object(), target_week_start=OVERRIDE_WEEK, preferred_page_id="weekly-agenda"
+        )
         assert source._primary().agenda_override == course.canvas_agenda_override
+        assert source._primary().preferred_page_id == "weekly-agenda"
         course.canvas_agenda_override = None
         normal = create_course_source_adapter(course, object(), target_week_start=OVERRIDE_WEEK)
         assert normal._primary().agenda_override is None
+        assert normal._primary().preferred_page_id is None
 
 
 def test_incidental_date_in_an_older_week_table_does_not_claim_the_next_week():

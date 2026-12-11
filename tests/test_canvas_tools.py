@@ -10,6 +10,7 @@ import pytest
 import requests
 
 from canvas_task_sync.agent_tools import AgentTool, AgentToolset, ToolRefusal
+from canvas_task_sync.sources import canvas
 from canvas_task_sync.sources.canvas import CanvasAgendaSource
 from canvas_task_sync.sources.canvas_tools import CanvasCourseReader, canvas_toolset
 
@@ -145,8 +146,8 @@ class DeckSession:
         return None
 
 
-def reader(*, max_reads=30, deck_session=None):
-    session = CanvasSession(routes())
+def reader(*, max_reads=30, deck_session=None, canvas_routes=None):
+    session = CanvasSession(canvas_routes if canvas_routes is not None else routes())
     source = CanvasAgendaSource(
         course_id=COURSE_ID,
         target_week_start=WEEK,
@@ -253,6 +254,46 @@ def test_search_overview_and_modules_come_from_what_discovery_read():
     with pytest.raises(ToolRefusal):
         tools.read_module("12")
     assert session.calls == calls_before
+
+
+def test_overview_shows_modules_and_due_dates_before_assignment_descriptions():
+    canvas_routes = routes()
+    canvas_routes[f"{PREFIX}/assignments"].extend(
+        {
+            "id": assignment_id,
+            "name": f'Worksheet {assignment_id} {"long title " * 12}',
+            "description": "<p>Complete the worksheet and submit it in Canvas.</p>",
+        }
+        for assignment_id in range(1000, 1100)
+    )
+    tools, _ = reader(canvas_routes=canvas_routes)
+
+    overview = tools.course_overview()[:8000]
+    assert overview.index("front_page") < overview.index('page id=weekly-agenda')
+    assert overview.index('page id=weekly-agenda') < overview.index("Modules (1)")
+    assert overview.index("Modules (1)") < overview.index("Assignments due")
+    assert overview.index('assignment id=501 "Practice set 4" due') < overview.index(
+        "Assignment documents (100)"
+    )
+
+
+def test_overview_search_and_reads_parse_each_document_once(monkeypatch):
+    tools, _ = reader()
+    parse_html = canvas._parse_html
+    parsed_bodies = []
+
+    def track_parse(body):
+        parsed_bodies.append(body)
+        return parse_html(body)
+
+    monkeypatch.setattr(canvas, "_parse_html", track_parse)
+    tools.course_overview()
+    tools.search("start unit 3")
+    tools.read_document("page", "weekly-agenda")
+    tools.read_document("page", "weekly-agenda")
+    tools.source.capture_document(tools.document("page", "weekly-agenda"))
+
+    assert parsed_bodies.count(PAGE_BODY) == 1
 
 
 def test_the_toolset_bounds_calls_results_and_failures():

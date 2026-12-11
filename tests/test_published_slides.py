@@ -27,6 +27,7 @@ from canvas_task_sync.models import (
 )
 from canvas_task_sync.scheduling import build_draft_tasks, row_date_ranges
 from canvas_task_sync.sources.canvas import CanvasAgendaNotFound, CanvasAgendaSource
+from canvas_task_sync.sources.canvas_tools import CanvasCourseReader
 from canvas_task_sync.sources.published_slides import (
     PublishedSlidesError,
     fetch_published_deck,
@@ -181,6 +182,7 @@ def deck_source(
     *,
     routes: dict | None = None,
     deck_session: FakeDeckSession | None = None,
+    preferred_page_id: str | None = None,
 ) -> tuple[CanvasAgendaSource, FakeCanvasSession, FakeDeckSession]:
     canvas_session = FakeCanvasSession(routes or canvas_routes())
     published = deck_session or FakeDeckSession()
@@ -192,6 +194,7 @@ def deck_source(
         session=canvas_session,
         timezone_name="America/New_York",
         published_session=published,
+        preferred_page_id=preferred_page_id,
     )
     return source, canvas_session, published
 
@@ -456,7 +459,9 @@ def test_edits_to_other_weeks_slides_do_not_change_the_week_capture():
 
 
 def test_week_without_dated_slides_reports_the_deck_state():
-    source, _, _ = deck_source(date(2026, 9, 28))
+    source, _, _ = deck_source(
+        date(2026, 9, 28), preferred_page_id=f"published_slides:{DECK_ID}"
+    )
 
     with pytest.raises(CanvasAgendaNotFound, match="has no slide dated in that week yet"):
         source.capture(include_image=False)
@@ -471,7 +476,13 @@ def test_unreadable_deck_is_reported_in_the_not_found_error():
         source.capture(include_image=False)
 
 
-def test_labeled_weekly_canvas_agenda_outranks_the_deck():
+@pytest.mark.parametrize(
+    ("preferred_page_id", "expected_kind"),
+    [(None, "front_page"), (f"published_slides:{DECK_ID}", "published_slides")],
+)
+def test_labeled_weekly_canvas_agenda_outranks_the_deck_unless_deck_is_preferred(
+    preferred_page_id, expected_kind
+):
     front = """
     <h2>Week of September 14</h2>
     <p>Learning Targets for the Week: memory.</p>
@@ -481,26 +492,53 @@ def test_labeled_weekly_canvas_agenda_outranks_the_deck():
       <tr><td>Tuesday</td><td>Jeopardy review</td><td>Study for the test</td></tr>
     </table>
     """
-    capture = deck_source(date(2026, 9, 14), routes=canvas_routes(front))[0].capture(
-        include_image=False
+    source, _, _ = deck_source(
+        date(2026, 9, 14), routes=canvas_routes(front), preferred_page_id=preferred_page_id
     )
+    capture = source.capture(include_image=False)
 
-    assert capture.source_metadata["canvas_kind"] == "front_page"
+    assert capture.source_metadata["canvas_kind"] == expected_kind
 
 
-def test_deck_outranks_a_stale_weekly_page_that_only_mentions_the_week():
+@pytest.mark.parametrize(
+    ("preferred_page_id", "expected_kind"),
+    [(None, "published_slides"), ("missing", "published_slides"), ("home", "front_page")],
+)
+def test_deck_outranks_a_lesser_weekly_page_unless_page_is_preferred(
+    preferred_page_id, expected_kind
+):
     stale = """
     <table><tr><td>AP PSYCHOLOGY September 8-11</td></tr>
       <tr><td>MONDAY</td><td>LABOR DAY</td><td></td></tr>
       <tr><td>TUESDAY</td><td>Memory, continued</td><td>Tasks</td></tr>
     </table>
     """
-    capture = deck_source(date(2026, 9, 7), routes=canvas_routes(stale))[0].capture(
-        include_image=False
+    source, _, _ = deck_source(
+        date(2026, 9, 7), routes=canvas_routes(stale), preferred_page_id=preferred_page_id
     )
+    capture = source.capture(include_image=False)
 
-    assert capture.source_metadata["canvas_kind"] == "published_slides"
-    assert capture.selection["matched_text"] == "Day 15: September 8"
+    assert capture.source_metadata["canvas_kind"] == expected_kind
+    if expected_kind == "published_slides":
+        assert capture.selection["matched_text"] == "Day 15: September 8"
+
+
+def test_deck_discovery_recapture_and_verifier_share_the_parsed_deck():
+    source, canvas_session, deck_session = deck_source(REFERENCE)
+    capture = source.capture(include_image=False)
+    document = source.find_document("published_slides", DECK_ID, fetch=False)
+    assert document is not None
+    original = capture.model_dump(exclude={"captured_at"})
+    assert source.capture_document(document).model_dump(exclude={"captured_at"}) == original
+
+    reader = CanvasCourseReader(source, candidate=capture)
+    assert reader.candidate_link
+    assert "Published Slides deck" in reader.follow_link(reader.candidate_link)
+    assert reader.deck_text(DECK_ID)
+    assert source.capture(include_image=False).model_dump(exclude={"captured_at"}) == original
+    assert [url for url, _ in deck_session.calls] == [viewer_url(DECK_ID)]
+    assert "Authorization" not in deck_session.headers
+    assert all(call.startswith(PREFIX) for call in canvas_session.calls)
 
 
 def test_slide_deadlines_use_slide_dates_stated_weekdays_and_linked_canvas_due_dates():
