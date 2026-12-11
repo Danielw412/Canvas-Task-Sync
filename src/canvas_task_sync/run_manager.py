@@ -216,6 +216,7 @@ class RunManager:
         self._worker_tasks: list[asyncio.Task[None]] = []
         self._event_condition = threading.Condition()
         self._queued: set[int] = set()
+        self._in_flight = 0
         self._client = SyncWorkerClient(config_path, max_workers=self._worker_count)
         self._local: Any | None = None
 
@@ -302,7 +303,7 @@ class RunManager:
         return run_id
 
     def queue_apply(self, run_id: int, *, plan_hash: str) -> None:
-        run = self.store.get_run(run_id, include_events=False)
+        run = self.store.get_run_state(run_id)
         if run is None:
             raise KeyError(run_id)
         if run.status != RunStatus.AWAITING_APPROVAL:
@@ -359,7 +360,7 @@ class RunManager:
 
     @property
     def busy(self) -> bool:
-        return bool(self._queued) or not self._queue.empty()
+        return bool(self._in_flight or self._queued) or not self._queue.empty()
 
     def _needs_in_process_run(self, run_id: int) -> bool:
         """True when this run depends on a capture only this process is holding.
@@ -368,7 +369,7 @@ class RunManager:
         process could read them from. Those runs stay here; everything else -- which is
         every Canvas, Slides, and Docs course -- goes to the worker.
         """
-        run = self.store.get_run(run_id, include_events=False)
+        run = self.store.get_run_state(run_id)
         if run is None:
             return False
         course = self.settings.courses.get(run.course_id)
@@ -403,7 +404,9 @@ class RunManager:
                 self._queue.task_done()
                 break
             self._queued.discard(run_id)
+            self._in_flight += 1
             try:
+                self._client.cancel_idle_shutdown()
                 await self._dispatch(run_id)
             except Exception:
                 # The worker process records the failure against the run itself; losing
@@ -417,6 +420,7 @@ class RunManager:
                     error_summary="The sync worker stopped before the run finished.",
                 )
             finally:
+                self._in_flight -= 1
                 self._queue.task_done()
                 self._notify()
                 if not self.busy:
@@ -424,6 +428,7 @@ class RunManager:
                     # serving the run's progress.
                     self._client.schedule_idle_shutdown()
                     release_memory()
+
 
 class ScheduleManager:
     def __init__(self, store: ControlStore, runs: RunManager) -> None:

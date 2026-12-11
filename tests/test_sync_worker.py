@@ -204,6 +204,61 @@ def test_new_work_cancels_a_pending_idle_shutdown(tmp_path):
     asyncio.run(scenario())
 
 
+def test_run_manager_stays_busy_until_all_dispatched_runs_finish(tmp_path, monkeypatch):
+    config = _write_project(tmp_path)
+    store = ControlStore(tmp_path / "control.sqlite3")
+    manager = RunManager(store, _settings(tmp_path), config_path=config)
+    idle_actions: list[str] = []
+    monkeypatch.setattr(
+        manager._client, "schedule_idle_shutdown", lambda: idle_actions.append("shutdown")
+    )
+    monkeypatch.setattr(
+        "canvas_task_sync.run_manager.release_memory", lambda: idle_actions.append("reclaim")
+    )
+
+    async def scenario() -> None:
+        both_dispatched, first_finished = asyncio.Event(), asyncio.Event()
+        release_first, release_second = asyncio.Event(), asyncio.Event()
+        dispatched: list[int] = []
+
+        async def dispatch(run_id: int) -> None:
+            dispatched.append(run_id)
+            if len(dispatched) == 2:
+                both_dispatched.set()
+            if run_id == first_run:
+                await release_first.wait()
+                first_finished.set()
+            else:
+                await release_second.wait()
+
+        monkeypatch.setattr(manager, "_dispatch", dispatch)
+        first_run = manager.create_health()
+        manager.create_health()
+        assert manager.busy
+        await manager.start()
+        try:
+            await asyncio.wait_for(both_dispatched.wait(), timeout=5)
+            assert manager.busy
+            release_first.set()
+            await asyncio.wait_for(first_finished.wait(), timeout=5)
+            assert manager.busy
+            assert idle_actions == []
+
+            release_second.set()
+            await asyncio.wait_for(manager._queue.join(), timeout=5)
+            assert not manager.busy
+            assert idle_actions == ["shutdown", "reclaim"]
+        finally:
+            release_first.set()
+            release_second.set()
+            await manager.stop()
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        store.close()
+
+
 def test_a_dead_worker_fails_the_run_instead_of_wedging_the_queue(tmp_path):
     config = _write_project(tmp_path)
     store = ControlStore(tmp_path / ".canvas-task-sync" / "control.sqlite3")
