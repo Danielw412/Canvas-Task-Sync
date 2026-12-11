@@ -346,3 +346,49 @@ def test_ambiguous_duplicate_row_move_does_not_guess():
         [_record(one, "first-vhl"), _record(two, "second-vhl")],
     )
     assert resolved[0] not in {"first-vhl", "second-vhl"}
+
+
+def _quiz(title, source_text, due, anchor):
+    return _draft(
+        anchor=anchor, source_text=source_text, title=title, due=due
+    ).model_copy(update={"task_type": TaskType.QUIZ})
+
+
+def _quiz_record(draft, logical_id):
+    return _record(draft, logical_id).model_copy(update={"task_type": TaskType.QUIZ})
+
+
+def test_named_assessment_moved_within_one_agenda_keeps_its_identity():
+    friday = _quiz("[PSYCH] Personality Quiz", "PERSONALITY QUIZ", date(2026, 12, 4), "c:4")
+    tuesday = _quiz(
+        "[PSYCH] Personality Quiz", "We will quiz on Tuesday", date(2026, 12, 8), "c:9"
+    )
+
+    resolved = resolve_logical_ids([tuesday], [_quiz_record(friday, "quiz-id")])
+
+    assert resolved == {0: "quiz-id"}
+
+
+def test_generic_or_ambiguous_assessment_moves_are_not_paired():
+    vocab = _quiz("[SPAN] Vocab Quiz", "VOCAB QUIZ", date(2026, 12, 4), "c:4")
+    moved_vocab = _quiz("[SPAN] Vocab Quiz", "We will quiz on Tuesday", date(2026, 12, 8), "c:9")
+    assert resolve_logical_ids([moved_vocab], [_quiz_record(vocab, "vocab-id")]) != {
+        0: "vocab-id"
+    }
+
+    # Two added copies for one dropped quiz: not one-to-one, so neither inherits it.
+    friday = _quiz("[PSYCH] Personality Quiz", "PERSONALITY QUIZ", date(2026, 12, 4), "c:4")
+    added = [
+        _quiz("[PSYCH] Personality Quiz", "Quiz on Tuesday", date(2026, 12, 8), "c:9"),
+        _quiz("[PSYCH] Personality Quiz", "Retake on Thursday", date(2026, 12, 10), "c:11"),
+    ]
+    resolved = resolve_logical_ids(added, [_quiz_record(friday, "quiz-id")])
+    assert "quiz-id" not in resolved.values()
+
+    # An assignment with the same name is not an assessment reschedule.
+    assignment = _draft(
+        anchor="c:9", source_text="Personality reflection", title="[PSYCH] Personality Quiz"
+    )
+    assert resolve_logical_ids([assignment], [_quiz_record(friday, "quiz-id")]) != {
+        0: "quiz-id"
+    }

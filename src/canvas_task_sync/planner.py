@@ -4,7 +4,7 @@ import hashlib
 import json
 import re
 from collections import Counter
-from datetime import date
+from datetime import date, timedelta
 
 from canvas_task_sync.gemini import normalized_text
 from canvas_task_sync.google_tasks import GoogleTasksClient, date_from_google_due
@@ -92,6 +92,8 @@ def _course_prefix(prefix: str, title: str) -> bool:
 
 
 SOURCE_WEEK_PATTERN = re.compile(r":week:(\d{4}-\d{2}-\d{2})$")
+# How far back an open, past-due specific item may be adopted when an agenda re-lists it.
+CARRYOVER_PAST_DUE_WINDOW = timedelta(weeks=4)
 
 
 def _source_week(source_key: str) -> date | None:
@@ -631,7 +633,9 @@ class SyncPlanner:
 
         Each agenda week is its own source, so an exam announced again next week, often
         with a new date, would otherwise become a second task. A still-open task from an
-        earlier agenda that is due this week or later is adopted and updated instead. A
+        earlier agenda that is due this week or later is adopted and updated instead. So is
+        a specific (reschedulable) item that is past due or undated, when its agenda is at
+        most four weeks older: the teacher listed it again, so it is still the same work. A
         newer agenda's task is never changed by an older one, and several open matches
         are left for a person rather than guessed.
 
@@ -669,7 +673,15 @@ class SyncPlanner:
                         newer.append(record)
                     continue
                 remote = remotes[(record.tasklist_id, str(record.google_task_id))]
-                if remote.status == "completed" or (week_start and due and due < week_start):
+                if remote.status == "completed":
+                    continue
+                if week_start and due and due < week_start and not (
+                    match.reschedulable
+                    and record_week is not None
+                    and week_start - record_week <= CARRYOVER_PAST_DUE_WINDOW
+                ):
+                    # A specific item an agenda lists again is still the same open task even
+                    # after its old date passed; a generic recurring one is a new occurrence.
                     continue
                 adoptable.append(record)
             if newer:

@@ -22,7 +22,7 @@ from canvas_task_sync.models import (
     UncertainItem,
 )
 from canvas_task_sync.planner import SyncPlanner, apply_sync_plan
-from canvas_task_sync.scheduling import VAGUE_TIMING_REASON
+from canvas_task_sync.scheduling import UNCLEAR_BY_INSTRUCTION_REASON, VAGUE_TIMING_REASON
 from canvas_task_sync.state import StateStore
 
 SOURCE_KEY = "google_slides:fixture:page"
@@ -526,15 +526,17 @@ def test_rescheduled_item_from_last_weeks_agenda_updates_the_existing_task():
 
 
 @pytest.mark.parametrize(
-    ("old_due", "status"),
+    ("old_due", "status", "old_week"),
     [
-        (date(2026, 10, 5), "completed"),  # Finished work is never re-opened or moved.
-        (date(2026, 9, 18), "needsAction"),  # Due before this week: a new occurrence.
+        # Finished work is never re-opened or moved.
+        (date(2026, 10, 5), "completed", LAST_WEEK),
+        # Past due on an agenda more than four weeks older: a new occurrence.
+        (date(2026, 8, 20), "needsAction", "canvas:11126:week:2026-08-17"),
     ],
 )
-def test_finished_or_past_tasks_from_older_agendas_are_not_adopted(old_due, status):
-    old = _exam_draft(LAST_WEEK, old_due, "October 5 FRQ section")
-    record = _week_record(old, "exam-id", "exam-remote", LAST_WEEK)
+def test_finished_or_stale_tasks_from_older_agendas_are_not_adopted(old_due, status, old_week):
+    old = _exam_draft(old_week, old_due, "October 5 FRQ section")
+    record = _week_record(old, "exam-id", "exam-remote", old_week)
 
     plan = _week_plan(
         [_exam_draft(THIS_WEEK, date(2026, 10, 6))],
@@ -723,3 +725,120 @@ def test_extraction_uncertainty_is_informational_not_a_conflict():
 
     assert [action.kind for action in plan.actions] == [SyncActionKind.UNCERTAIN]
     assert plan.actions[0].conflict is False
+
+
+DEC_WEEK = "canvas:11126:week:2026-12-07"
+
+
+def _week_draft(source_key, due, title, source_text):
+    return _draft(due=due, title=title).model_copy(
+        update={"source_key": source_key, "source_text": source_text}
+    )
+
+
+def test_specific_item_relisted_after_its_date_passed_updates_the_open_task():
+    # "Unit 6 Lewis structures packet" was listed four weeks running and became four tasks.
+    text = "Unit 6 Lewis structures packet"
+    title = "[CHEM] Unit 6 Lewis structures packet"
+    weeks = ("2026-11-16", "2026-11-23", "2026-11-30")
+    olds = [
+        _week_draft(f"canvas:11126:week:{week}", date.fromisoformat(week), title, text)
+        for week in weeks
+    ]
+    records = [
+        _week_record(old, f"id-{index}", f"remote-{index}", old.source_key)
+        for index, old in enumerate(olds)
+    ]
+    remotes = [_remote(f"remote-{index}", old) for index, old in enumerate(olds)]
+
+    plan = _week_plan(
+        [_week_draft(DEC_WEEK, date(2026, 12, 8), title, text)],
+        carryover=records,
+        remotes=remotes,
+        source_key=DEC_WEEK,
+        week=date(2026, 12, 7),
+    )
+
+    # The latest agenda's open copy is adopted and moved, not duplicated.
+    assert [action.kind for action in plan.actions] == [SyncActionKind.UPDATE]
+    assert plan.actions[0].logical_id == "id-2"
+    assert plan.actions[0].due_date == date(2026, 12, 8)
+
+
+def test_numbered_assignment_relisted_with_a_later_date_is_adopted():
+    title = "[CHEM] Unit 6 Assignment 2"
+    old = _week_draft(
+        "canvas:11126:week:2026-11-23", date(2026, 11, 25), title, "Unit 6 Assignment 2"
+    )
+    record = _week_record(old, "assignment-id", "assignment-remote", old.source_key)
+
+    plan = _week_plan(
+        [_week_draft(DEC_WEEK, date(2026, 12, 7), title, "Unit 6 Assignment 2 due Monday")],
+        carryover=[record],
+        remotes=[_remote("assignment-remote", old)],
+        source_key=DEC_WEEK,
+        week=date(2026, 12, 7),
+    )
+
+    assert [action.kind for action in plan.actions] == [SyncActionKind.UPDATE]
+    assert plan.actions[0].logical_id == "assignment-id"
+
+
+def test_undated_relisting_adopts_the_past_due_specific_task():
+    title = "[CHEM] Unit 6 Lewis structures packet"
+    text = "Unit 6 Lewis structures packet"
+    old = _week_draft("canvas:11126:week:2026-11-30", date(2026, 12, 1), title, text)
+    record = _week_record(old, "packet-id", "packet-remote", old.source_key)
+    undated = _week_draft(DEC_WEEK, None, title, text).model_copy(
+        update={"due_uncertain": True, "due_uncertain_reason": UNCLEAR_BY_INSTRUCTION_REASON}
+    )
+
+    plan = _week_plan(
+        [undated],
+        carryover=[record],
+        remotes=[_remote("packet-remote", old)],
+        source_key=DEC_WEEK,
+        week=date(2026, 12, 7),
+    )
+
+    # The course leaves the date unclear, so the old, fake date is withdrawn.
+    assert [action.kind for action in plan.actions] == [SyncActionKind.UPDATE]
+    assert plan.actions[0].logical_id == "packet-id"
+    assert plan.actions[0].due_date is None
+    assert plan.actions[0].due_uncertain is True
+
+
+def test_generic_item_past_due_from_last_week_is_still_a_new_task():
+    old = _week_draft(
+        "canvas:11126:week:2026-11-30", date(2026, 12, 1), "[SPANISH] VHL practice", "VHL"
+    )
+    record = _week_record(old, "vhl-id", "vhl-remote", old.source_key)
+
+    plan = _week_plan(
+        [_week_draft(DEC_WEEK, date(2026, 12, 8), "[SPANISH] VHL practice", "VHL")],
+        carryover=[record],
+        remotes=[_remote("vhl-remote", old)],
+        source_key=DEC_WEEK,
+        week=date(2026, 12, 7),
+    )
+
+    assert [action.kind for action in plan.actions] == [SyncActionKind.CREATE]
+
+
+def test_assessment_moved_within_one_agenda_updates_instead_of_conflicting():
+    title = "[PSYCH] Personality Quiz"
+    friday = _draft(due=date(2026, 12, 4), title=title, task_type=TaskType.QUIZ).model_copy(
+        update={"source_text": "PERSONALITY QUIZ", "source_anchor": "canvas:psych:4"}
+    )
+    record = _record(friday, "quiz-id").model_copy(update={"task_type": TaskType.QUIZ})
+    remote = _remote("remote-1", friday)
+    tuesday = _draft(due=date(2026, 12, 8), title=title, task_type=TaskType.QUIZ).model_copy(
+        update={"source_text": "We will quiz on Tuesday", "source_anchor": "canvas:psych:9"}
+    )
+
+    plan = _plan([tuesday], records=[record], remotes=[remote])
+
+    assert [action.kind for action in plan.actions] == [SyncActionKind.UPDATE]
+    assert plan.actions[0].logical_id == "quiz-id"
+    assert plan.actions[0].due_date == date(2026, 12, 8)
+    assert not any(action.conflict for action in plan.actions)
