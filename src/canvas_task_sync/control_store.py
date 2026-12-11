@@ -7,6 +7,7 @@ import uuid
 from collections.abc import Iterable
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
+from time import monotonic, sleep
 from typing import Any
 
 from canvas_task_sync.models import AcquisitionStrategy, ExtractionMode, SyncPlan, WeekSelection
@@ -27,9 +28,17 @@ from canvas_task_sync.web_models import (
     ScheduleUpdate,
 )
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
+_PREPARED_PLAN_STATUSES = (RunStatus.AWAITING_APPROVAL, RunStatus.QUEUED, RunStatus.APPLYING)
+_RUN_SUMMARY_COLUMNS = """
+    id, operation_id, course_id, trigger, requested_mode, status, stage, created_at, started_at,
+    finished_at, extraction_mode, week_selection, target_week_start, acquisition_strategy,
+    counts_json, applied_counts_json, plan_hash, error_code, error_summary, schedule_id
+"""
+_RUN_DETAIL_COLUMNS = """
+    include_past, test_rebase_week, config_hash, page_hash, remote_hash, cancel_requested
+"""
 SCHEMA = """
-PRAGMA foreign_keys = ON;
 CREATE TABLE IF NOT EXISTS schema_meta (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
@@ -65,8 +74,8 @@ CREATE TABLE IF NOT EXISTS runs (
     error_summary TEXT
 );
 CREATE INDEX IF NOT EXISTS runs_created_at ON runs(created_at DESC);
-CREATE INDEX IF NOT EXISTS runs_course ON runs(course_id, created_at DESC);
-CREATE INDEX IF NOT EXISTS runs_status ON runs(status, created_at DESC);
+CREATE INDEX IF NOT EXISTS runs_course_id ON runs(course_id, id DESC);
+CREATE INDEX IF NOT EXISTS runs_status_id ON runs(status, id DESC);
 CREATE TABLE IF NOT EXISTS run_events (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     run_id INTEGER NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
@@ -80,8 +89,6 @@ CREATE TABLE IF NOT EXISTS run_events (
     duration_ms INTEGER,
     UNIQUE(run_id, sequence)
 );
-CREATE INDEX IF NOT EXISTS run_events_run ON run_events(run_id, sequence);
-CREATE INDEX IF NOT EXISTS run_events_created ON run_events(created_at DESC);
 CREATE TABLE IF NOT EXISTS schedules (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL,
@@ -108,8 +115,9 @@ CREATE TABLE IF NOT EXISTS schedule_occurrences (
     created_at TEXT NOT NULL,
     UNIQUE(schedule_id, scheduled_for)
 );
-CREATE INDEX IF NOT EXISTS schedule_occurrences_schedule
-    ON schedule_occurrences(schedule_id, scheduled_for DESC);
+CREATE INDEX IF NOT EXISTS schedule_occurrences_run ON schedule_occurrences(run_id);
+CREATE INDEX IF NOT EXISTS schedule_occurrences_scheduled_for
+    ON schedule_occurrences(scheduled_for DESC);
 CREATE TABLE IF NOT EXISTS control_settings (
     key TEXT PRIMARY KEY,
     value_json TEXT NOT NULL,
@@ -142,14 +150,51 @@ class ControlStore:
         self.connection = sqlite3.connect(path, check_same_thread=False)
         self.connection.row_factory = sqlite3.Row
         self._lock = threading.RLock()
-        with self._lock:
+        try:
             self.connection.execute("PRAGMA foreign_keys = ON")
-            self.connection.execute("PRAGMA journal_mode = WAL")
             self.connection.execute("PRAGMA busy_timeout = 5000")
+            self._enable_wal()
             # 512 KiB instead of the 2 MiB default. Run history queries are small and
             # this process stays resident for weeks.
             self.connection.execute("PRAGMA cache_size = -512")
-            self.connection.executescript(SCHEMA)
+            self._initialize_schema()
+        except Exception:
+            self.connection.close()
+            raise
+
+    def _enable_wal(self) -> None:
+        # Switching from a rollback journal to WAL can report BUSY immediately,
+        # even with a busy timeout, when two processes open the database together.
+        deadline = monotonic() + 5
+        while True:
+            try:
+                self.connection.execute("PRAGMA journal_mode = WAL").fetchone()
+                return
+            except sqlite3.OperationalError as error:
+                if error.sqlite_errorcode != sqlite3.SQLITE_BUSY or monotonic() >= deadline:
+                    raise
+                sleep(0.02)
+
+    def _schema_is_current(self) -> bool:
+        schema_meta = self.connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_meta'"
+        ).fetchone()
+        if schema_meta is None:
+            return False
+        version = self.connection.execute(
+            "SELECT value FROM schema_meta WHERE key = 'version'"
+        ).fetchone()
+        return version is not None and version["value"] == str(SCHEMA_VERSION)
+
+    def _initialize_schema(self) -> None:
+        if self._schema_is_current():
+            return
+        with self.connection:
+            # Serialize migrations before inspecting columns, including when the worker
+            # and web processes both observe an older schema.
+            self.connection.executescript("BEGIN IMMEDIATE;\n" + SCHEMA)
+            if self._schema_is_current():
+                return
             columns = {row["name"] for row in self.connection.execute("PRAGMA table_info(runs)")}
             for name, definition in (
                 ("week_selection", "TEXT NOT NULL DEFAULT 'this_week'"),
@@ -167,9 +212,19 @@ class ControlStore:
                 "CREATE INDEX IF NOT EXISTS runs_operation ON runs(operation_id, id)"
             )
             self.connection.execute(
-                "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('version', ?)",
-                (str(SCHEMA_VERSION),),
+                """
+                UPDATE runs SET prepared_json = NULL
+                 WHERE prepared_json IS NOT NULL
+                   AND (status NOT IN (?, ?, ?) OR test_rebase_week IS NOT NULL)
+                """,
+                _PREPARED_PLAN_STATUSES,
             )
+            # The UNIQUE constraints already index run event sequences and schedule times.
+            self.connection.execute("DROP INDEX IF EXISTS run_events_run")
+            self.connection.execute("DROP INDEX IF EXISTS run_events_created")
+            self.connection.execute("DROP INDEX IF EXISTS schedule_occurrences_schedule")
+            self.connection.execute("DROP INDEX IF EXISTS runs_course")
+            self.connection.execute("DROP INDEX IF EXISTS runs_status")
             self.connection.execute(
                 """
                 INSERT OR IGNORE INTO control_settings(key, value_json, updated_at)
@@ -177,11 +232,20 @@ class ControlStore:
                 """,
                 (_iso(utc_now()),),
             )
-            self.connection.commit()
+            self.connection.execute(
+                "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('version', ?)",
+                (str(SCHEMA_VERSION),),
+            )
 
     def close(self) -> None:
         with self._lock:
-            self.connection.close()
+            try:
+                # A worker may close while the web process is reading or writing.
+                # Skip truncation if another connection is busy.
+                self.connection.execute("PRAGMA busy_timeout = 0")
+                self.connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            finally:
+                self.connection.close()
 
     def create_run(
         self,
@@ -260,10 +324,16 @@ class ControlStore:
                 normalized[key] = _iso(value)
             elif isinstance(value, bool):
                 normalized[key] = int(value)
+            elif key == "error_summary" and isinstance(value, str):
+                normalized[key] = redact_text(value)
+            elif key == "prepared_json" and value is None:
+                normalized[key] = None
             elif key.endswith("_json") and not isinstance(value, str):
                 normalized[key] = json.dumps(value, ensure_ascii=False, sort_keys=True)
             else:
                 normalized[key] = value
+        if "status" in normalized and normalized["status"] not in _PREPARED_PLAN_STATUSES:
+            normalized["prepared_json"] = None
         assignments = ", ".join(f"{key} = ?" for key in normalized)
         with self._lock:
             self.connection.execute(
@@ -307,15 +377,21 @@ class ControlStore:
         run_id: int,
         *,
         plan: SyncPlan,
-        prepared_json: str,
+        prepared_json: str | None,
         plan_hash: str,
         config_hash: str,
         page_hash: str,
         remote_hash: str,
         counts: dict[str, int],
+        status: RunStatus,
+        stage: RunStage,
+        finished_at: datetime | None = None,
     ) -> None:
         self.update_run(
             run_id,
+            status=status,
+            stage=stage,
+            finished_at=finished_at,
             plan_json=plan.model_dump_json(),
             prepared_json=prepared_json,
             plan_hash=plan_hash,
@@ -344,48 +420,67 @@ class ControlStore:
         metadata: dict[str, Any] | None = None,
         duration_ms: int | None = None,
     ) -> RunEvent:
-        with self._lock:
+        created_at = utc_now()
+        safe_message = redact_text(message)
+        safe_metadata = sanitize(metadata or {})
+        metadata_json = json.dumps(safe_metadata, ensure_ascii=False, sort_keys=True)
+        action = safe_metadata.get("action") if event_type == "action_applied" else None
+        with self._lock, self.connection:
+            # Allocate the sequence in the INSERT so concurrent writers cannot pick
+            # the same value before either has acquired SQLite's write lock.
             row = self.connection.execute(
-                "SELECT COALESCE(MAX(sequence), 0) + 1 AS sequence "
-                "FROM run_events WHERE run_id = ?",
-                (run_id,),
-            ).fetchone()
-            sequence = int(row["sequence"])
-            created_at = utc_now()
-            cursor = self.connection.execute(
                 """
                 INSERT INTO run_events(
                     run_id, sequence, created_at, stage, event_type, level,
                     message, metadata_json, duration_ms
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                )
+                SELECT ?, COALESCE(MAX(sequence), 0) + 1, ?, ?, ?, ?, ?, ?, ?
+                  FROM run_events WHERE run_id = ?
+                RETURNING id, sequence
                 """,
                 (
                     run_id,
-                    sequence,
                     _iso(created_at),
                     stage.value,
                     event_type,
                     level.value,
-                    redact_text(message),
-                    json.dumps(sanitize(metadata or {}), ensure_ascii=False, sort_keys=True),
+                    safe_message,
+                    metadata_json,
                     duration_ms,
+                    run_id,
                 ),
-            )
-            self.connection.execute(
-                "UPDATE runs SET stage = ? WHERE id = ?", (stage.value, run_id)
-            )
-            self.connection.commit()
-            event_id = int(cursor.lastrowid)
+            ).fetchone()
+            if action:
+                action_key = str(action)
+                self.connection.execute(
+                    """
+                    UPDATE runs
+                       SET stage = ?,
+                           applied_counts_json = json_patch(
+                               applied_counts_json,
+                               json_object(?, COALESCE((
+                                   SELECT value FROM json_each(applied_counts_json) WHERE key = ?
+                               ), 0) + 1)
+                           )
+                     WHERE id = ?
+                    """,
+                    (stage.value, action_key, action_key, run_id),
+                )
+            else:
+                self.connection.execute(
+                    "UPDATE runs SET stage = ? WHERE id = ? AND stage <> ?",
+                    (stage.value, run_id, stage.value),
+                )
         return RunEvent(
-            id=event_id,
+            id=row["id"],
             run_id=run_id,
-            sequence=sequence,
+            sequence=row["sequence"],
             created_at=created_at,
             stage=stage,
             event_type=event_type,
             level=level,
-            message=redact_text(message),
-            metadata=sanitize(metadata or {}),
+            message=safe_message,
+            metadata=safe_metadata,
             duration_ms=duration_ms,
         )
 
@@ -420,11 +515,29 @@ class ControlStore:
 
     def get_run(self, run_id: int, *, include_events: bool = True) -> RunDetail | None:
         with self._lock:
-            row = self.connection.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
+            row = self.connection.execute(
+                f"""
+                SELECT {_RUN_SUMMARY_COLUMNS}, {_RUN_DETAIL_COLUMNS}, plan_json
+                  FROM runs WHERE id = ?
+                """,  # noqa: S608 - fixed column lists.
+                (run_id,),
+            ).fetchone()
         if row is None:
             return None
         events = self.events_after(run_id) if include_events else []
-        return self._run_detail_from_row(row, events)
+        return self._run_detail_from_row(row, events, plan_json=row["plan_json"])
+
+    def get_run_state(self, run_id: int) -> RunDetail | None:
+        """Fetch run fields used by the queue and executor without the plan or events."""
+        with self._lock:
+            row = self.connection.execute(
+                f"""
+                SELECT {_RUN_SUMMARY_COLUMNS}, {_RUN_DETAIL_COLUMNS}
+                  FROM runs WHERE id = ?
+                """,  # noqa: S608 - fixed column lists.
+                (run_id,),
+            ).fetchone()
+        return self._run_detail_from_row(row, []) if row is not None else None
 
     def list_runs(
         self,
@@ -447,7 +560,9 @@ class ControlStore:
         parameters.append(limit)
         with self._lock:
             rows = self.connection.execute(
-                f"SELECT * FROM runs {where} ORDER BY id DESC LIMIT ?",  # noqa: S608
+                f"""
+                SELECT {_RUN_SUMMARY_COLUMNS} FROM runs {where} ORDER BY id DESC LIMIT ?
+                """,  # noqa: S608 - fixed column lists and parameterized filters.
                 parameters,
             ).fetchall()
         return [self._run_summary_from_row(row) for row in rows]
@@ -459,7 +574,9 @@ class ControlStore:
     def runs_for_operation(self, operation_id: str) -> list[RunSummary]:
         with self._lock:
             rows = self.connection.execute(
-                "SELECT * FROM runs WHERE operation_id = ? ORDER BY id",
+                f"""
+                SELECT {_RUN_SUMMARY_COLUMNS} FROM runs WHERE operation_id = ? ORDER BY id
+                """,  # noqa: S608 - fixed column list.
                 (operation_id,),
             ).fetchall()
         return [self._run_summary_from_row(row) for row in rows]
@@ -848,12 +965,14 @@ class ControlStore:
         )
 
     @classmethod
-    def _run_detail_from_row(cls, row: sqlite3.Row, events: list[RunEvent]) -> RunDetail:
+    def _run_detail_from_row(
+        cls, row: sqlite3.Row, events: list[RunEvent], *, plan_json: str | None = None
+    ) -> RunDetail:
         summary = cls._run_summary_from_row(row)
         plan: SyncPlan | None = None
-        if row["plan_json"]:
+        if plan_json:
             try:
-                plan = SyncPlan.model_validate_json(row["plan_json"])
+                plan = SyncPlan.model_validate_json(plan_json)
             except ValueError:
                 plan = None
         return RunDetail(

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import threading
+from contextlib import closing
 from datetime import UTC, date, datetime, time
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -30,6 +31,7 @@ from canvas_task_sync.run_executor import (
     _review_attention_count,
 )
 from canvas_task_sync.run_manager import (
+    RunManager,
     ScheduleManager,
     next_schedule_occurrence,
 )
@@ -292,12 +294,14 @@ class _FakePreviewService:
     def __init__(self, settings: ProjectSettings, prepared: PreparedPlan) -> None:
         self.settings = settings
         self.prepared = prepared
+        self.applied: list[tuple[PreparedPlan, bool]] = []
 
     def prepare(self, **_kwargs) -> PreparedPlan:
         return self.prepared
 
     def apply(self, prepared: PreparedPlan, *, progress, safe_subset: bool) -> AppliedPlanResult:
-        del prepared, progress, safe_subset
+        del progress
+        self.applied.append((prepared, safe_subset))
         return AppliedPlanResult(applied_counts={}, completed_action_indexes=[])
 
 
@@ -339,7 +343,7 @@ def _run_auto_apply(tmp_path: Path, course, actions: list[SyncAction]):
             trigger=RunTrigger.MANUAL,
             requested_mode=RunMode.AUTO_APPLY,
         )
-        executor._execute_preview(run_id, StoreProgressSink(store, run_id, threading.Condition()))
+        executor.execute(run_id)
         return store.get_run(run_id)
     finally:
         store.close()
@@ -396,6 +400,49 @@ def test_auto_apply_needs_review_when_remote_state_conflicts(tmp_path, spanish_c
 
     assert run.status == RunStatus.REVIEW_NEEDED
     assert run.counts["conflict"] == 1
+
+
+@pytest.mark.parametrize("outcome", ["apply", "cancel", "rebase"])
+def test_approved_preview_keeps_its_snapshot_until_the_run_finishes(
+    tmp_path, spanish_course, outcome
+):
+    config_path = _write_project(tmp_path)
+    settings = ConfigurationService(config_path).load()
+    prepared = _prepared_plan(spanish_course, [])
+    service = _FakePreviewService(settings, prepared)
+    path = tmp_path / "control.sqlite3"
+
+    with closing(ControlStore(path)) as web, closing(ControlStore(path)) as worker:
+        manager = RunManager(web, settings, config_path=config_path)
+        executor = RunExecutor(worker, service)
+        run_id = web.create_run(
+            course_id="spanish",
+            trigger=RunTrigger.MANUAL,
+            requested_mode=RunMode.PREVIEW,
+            test_rebase_week=date(2026, 9, 7) if outcome == "rebase" else None,
+        )
+        executor.execute(run_id)
+        assert web.get_run_state(run_id).status == RunStatus.AWAITING_APPROVAL
+        if outcome == "rebase":
+            assert web.get_run(run_id).plan == prepared.plan
+            assert web.prepared_json(run_id) is None
+            with pytest.raises(ValueError, match="rebased diagnostic preview"):
+                manager.queue_apply(run_id, plan_hash=prepared.plan_hash)
+            return
+        assert web.prepared_json(run_id) == prepared.model_dump_json()
+
+        manager.queue_apply(run_id, plan_hash=prepared.plan_hash)
+        assert worker.get_run_state(run_id).status == RunStatus.QUEUED
+        assert worker.prepared_json(run_id) == prepared.model_dump_json()
+        if outcome == "cancel":
+            assert manager.cancel(run_id)
+        executor.execute(run_id)
+
+        run = web.get_run(run_id)
+        assert run.status == (RunStatus.CANCELLED if outcome == "cancel" else RunStatus.SUCCEEDED)
+        assert run.plan == prepared.plan
+        assert web.prepared_json(run_id) is None
+        assert service.applied == ([(prepared, False)] if outcome == "apply" else [])
 
 
 def test_next_occurrence_normalizes_spring_dst_gap_and_uses_first_fall_fold():
