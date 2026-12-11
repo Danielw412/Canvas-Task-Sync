@@ -700,6 +700,26 @@ def _named_agenda(
     return reference, capture, None
 
 
+def _established_agenda_stands(
+    source: CanvasAgendaSource, candidate: SourceCapture, accepted: list[CheckedEvidence]
+) -> bool:
+    """Whether discovery's agenda is the one this week already uses and still holds up.
+
+    It holds up when its own dates support the week, nothing in them contradicts it, and the
+    agent brought no checked evidence that the candidate itself belongs to another week.
+    """
+    preferred = getattr(source, "preferred_page_id", None)
+    if not preferred or candidate.page_id != preferred:
+        return False
+    week = source.target_week_start
+    facts = source.week_facts(candidate)
+    if week_conflict(facts, week) is not None or not week_support(facts, week, [], candidate):
+        return False
+    return not any(
+        item.source_kind == "candidate" and item.supports == "other_week" for item in accepted
+    )
+
+
 def check_verdict(
     verdict: AgendaVerdict,
     *,
@@ -740,6 +760,25 @@ def check_verdict(
             update={"table_number": verdict.agenda.table_number}
         )
         agenda_capture = candidate
+    if (
+        status == AgendaStatus.VERIFIED
+        and candidate is not None
+        and agenda_capture is not None
+        and reference is not None
+        and not uses_candidate
+        and _established_agenda_stands(source, candidate, accepted)
+    ):
+        # A course can hold two agendas that are both right for the week (a weekly page and
+        # a daily deck). Which one a week uses was settled by its first applied sync; an
+        # agent preferring the other is not a reason to move every task mid-week.
+        reasons.append(
+            f"{reference.label} was also offered as this week's agenda, but this week's "
+            "syncs already use discovery's agenda and its own dates still place it in the "
+            "week, so it was kept"
+        )
+        reference = candidate_reference(candidate)
+        agenda_capture = candidate
+        uses_candidate = True
 
     def downgrade(to: AgendaStatus, reason: str) -> None:
         nonlocal status

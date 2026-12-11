@@ -134,7 +134,9 @@ def course_routes(body: str, *, extra_pages=()) -> dict[str, object]:
     return routes
 
 
-def canvas_source(routes, *, week=WEEK, current=WEEK) -> tuple[CanvasAgendaSource, FakeSession]:
+def canvas_source(
+    routes, *, week=WEEK, current=WEEK, preferred=None
+) -> tuple[CanvasAgendaSource, FakeSession]:
     session = FakeSession(routes)
     return (
         CanvasAgendaSource(
@@ -145,6 +147,7 @@ def canvas_source(routes, *, week=WEEK, current=WEEK) -> tuple[CanvasAgendaSourc
             token="test-token",
             session=session,
             timezone_name="America/New_York",
+            preferred_page_id=preferred,
         ),
         session,
     )
@@ -1229,3 +1232,72 @@ def test_a_rejection_is_never_carried_forward(course):
     resolve(check, canvas_source(course_routes(EDITED))[0])
     assert len(agent.prompts) == 1
     assert check.record.status == AgendaStatus.VERIFIED and not check.record.carried_forward
+
+
+# --- A week's established agenda ----------------------------------------------------------
+
+
+def _two_valid_agendas():
+    """A weekly page discovery picks, and a second page that is just as right for the week."""
+    other = {
+        "url": "unit-3-agenda",
+        "title": "Unit 3 agenda",
+        "html_url": f"{BASE}/courses/{COURSE_ID}/pages/unit-3-agenda",
+        "body": agenda_table("Unit 3", "Monday|Start Unit 3 lab", link(501, "Practice set 4")),
+    }
+    return course_routes(CORRECT, extra_pages=[other])
+
+
+def _prefers_the_other(*extra):
+    return verdict(
+        "verified",
+        named(identifier="unit-3-agenda", table=1),
+        [
+            evidence(
+                "assignment_due",
+                "Practice set 4",
+                source=("assignment", "501"),
+                stated="2026-08-25",
+                supports="requested_week",
+            ),
+            *extra,
+        ],
+    )
+
+
+def test_an_agents_preferred_alternative_does_not_move_a_week_off_its_established_agenda(
+    course,
+):
+    # Without an established agenda the agent's choice stands, as before.
+    free = verifier(course, ScriptedAgent(_prefers_the_other()))
+    assert resolve(free, canvas_source(_two_valid_agendas())[0]).page_id == "unit-3-agenda"
+
+    # This week's applied syncs already use the weekly page, and its own heading still
+    # names the week: it is kept, and the record says why.
+    check = verifier(course, ScriptedAgent(_prefers_the_other()))
+    capture = resolve(check, canvas_source(_two_valid_agendas(), preferred="weekly-agenda")[0])
+    record = check.record
+    assert capture.page_id == "weekly-agenda"
+    assert record.status == AgendaStatus.VERIFIED and record.uses_candidate
+    assert record.agenda.id == "weekly-agenda"
+    assert any("so it was kept" in reason for reason in record.reasons)
+    replayed = resolve(
+        AgendaVerifier.replay(record, course=course),
+        canvas_source(_two_valid_agendas(), preferred="weekly-agenda")[0],
+    )
+    assert replayed.page_hash == capture.page_hash
+
+
+def test_checked_evidence_against_the_established_agenda_still_lets_the_agent_replace_it(
+    course,
+):
+    against = evidence(
+        "heading_date",
+        "Week of August 17",
+        source=("candidate", None),
+        stated="2026-08-17",
+        supports="other_week",
+    )
+    check = verifier(course, ScriptedAgent(_prefers_the_other(against)))
+    capture = resolve(check, canvas_source(_two_valid_agendas(), preferred="weekly-agenda")[0])
+    assert capture.page_id == "unit-3-agenda" and not check.record.uses_candidate
