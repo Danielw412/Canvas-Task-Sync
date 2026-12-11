@@ -277,6 +277,35 @@ def _settings(spanish_course, **agent) -> ProjectSettings:
     )
 
 
+def test_agenda_verification_runs_at_medium_effort_unless_configured(spanish_course):
+    def effort(**agent) -> str | None:
+        settings = _settings(spanish_course, **agent)
+        return settings.verification_agent_for(settings.courses["spanish"]).effort
+
+    # It follows extraction's effort but never rises above medium on its own.
+    assert effort(provider="claude", model="claude-sonnet-5-5", effort="high") == "medium"
+    assert effort(provider="claude", model="claude-sonnet-5-5", effort="max") == "medium"
+    assert effort(provider="claude", model="claude-sonnet-5-5", effort="low") == "low"
+    assert (
+        effort(
+            provider="claude",
+            model="claude-sonnet-5-5",
+            effort="medium",
+            verification_effort="high",
+        )
+        == "high"
+    )
+    # A model with no effort setting, and Gemini (which never verifies), are left alone.
+    assert effort(provider="claude", model="claude-haiku-4-5-20251001") is None
+    settings = _settings(spanish_course, provider="claude", effort="high")
+    course = settings.courses["spanish"]
+    assert settings.extraction_agent_for(course).effort == "high"
+    with pytest.raises(ValueError, match="verification effort"):
+        ExtractionAgentSettings(
+            provider="gemini", model="gemini-3.7-flash", verification_effort="max"
+        )
+
+
 def test_the_default_keeps_each_courses_gemini_chain_and_its_cache_key(spanish_course):
     settings = _settings(spanish_course)
     course = settings.courses["spanish"]

@@ -860,7 +860,12 @@ def test_extraction_agent_settings_round_trip_through_the_api(tmp_path):
     app = create_web_app(config)
     with TestClient(app) as client:
         initial = client.get("/api/v1/settings/extraction-agent").json()
-        assert initial["settings"] == {"provider": "gemini", "model": None, "effort": "medium"}
+        assert initial["settings"] == {
+            "provider": "gemini",
+            "model": None,
+            "effort": "medium",
+            "verification_effort": None,
+        }
         providers = {item["id"]: item for item in initial["providers"]}
         assert [model["id"] for model in providers["claude"]["models"]] == [
             "claude-sonnet-5-5",
