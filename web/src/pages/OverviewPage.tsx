@@ -38,8 +38,8 @@ import {
   revalidateOverview,
   stageLabels,
   useOverview,
-  wakeExtensionCaptureQueue,
 } from '../lib/api'
+import { wakeExtensionCaptureQueue } from '../lib/extension'
 import type {
   AcquisitionStrategy,
   CourseView,

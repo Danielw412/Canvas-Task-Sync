@@ -281,13 +281,6 @@ export function revalidateOverview() {
   return mutate((key) => typeof key === 'string' && key.includes('/api/v1/overview'))
 }
 
-export function wakeExtensionCaptureQueue() {
-  window.postMessage(
-    { source: 'canvas-task-sync-web', type: 'capture-requested' },
-    window.location.origin,
-  )
-}
-
 function formatAgendaWeekRange(start: Date, end: Date) {
   const month = new Intl.DateTimeFormat('en-US', { month: 'short', timeZone: 'UTC' })
   const startMonth = month.format(start)

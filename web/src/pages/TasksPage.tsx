@@ -1,6 +1,6 @@
-import { CaretRightIcon, CheckIcon, ListChecksIcon, MagnifyingGlassIcon, PlusIcon, XCircleIcon } from '@phosphor-icons/react'
+import { ArrowClockwiseIcon, CaretRightIcon, CheckIcon, ListChecksIcon, MagnifyingGlassIcon, PlusIcon, XCircleIcon } from '@phosphor-icons/react'
 import { useMemo, useState } from 'react'
-import useSWR, { mutate } from 'swr'
+import useSWR from 'swr'
 import { useApp } from '../components/AppContext'
 import { Button, Disclosure, EmptyState, Field, PageHeader, Segmented, Sheet, SkeletonRows } from '../components/ui'
 import { dueDayDifference, fetchJson, formatDueDate, mutateJson } from '../lib/api'
@@ -28,7 +28,10 @@ function bucketLabel(bucket: Bucket, filter: TaskFilter) {
 
 export default function TasksPage() {
   const { selectedCourseId, toast } = useApp()
-  const { data: tasks, error, isLoading } = useSWR<TrackedTask[]>('/api/v1/tasks', fetchJson)
+  const { data: tasks, error, isLoading, isValidating, mutate } = useSWR<TrackedTask[]>('/api/v1/tasks', fetchJson, {
+    revalidateOnFocus: false,
+    revalidateOnReconnect: false,
+  })
   const { data: courses } = useSWR<CourseView[]>('/api/v1/courses', fetchJson)
   const [query, setQuery] = useState('')
   const [filter, setFilter] = useState<TaskFilter>('open')
@@ -62,7 +65,10 @@ export default function TasksPage() {
     <PageHeader
       title="Tasks"
       description="Everything synced to Google Tasks, plus tasks you add yourself."
-      actions={<Button icon={PlusIcon} disabled={!courses?.length} onClick={() => setEditing('new')}>New task</Button>}
+      actions={<>
+        <Button variant="secondary" icon={ArrowClockwiseIcon} loading={isValidating} onClick={() => void mutate()}>Refresh</Button>
+        <Button icon={PlusIcon} disabled={!courses?.length} onClick={() => setEditing('new')}>New task</Button>
+      </>}
     />
     <div className="toolbar">
       <label className="search">
@@ -126,7 +132,7 @@ export default function TasksPage() {
       defaultCourseId={courseFilter || selectedCourseId}
       onClose={() => setEditing(null)}
       onSaved={async (task) => {
-        await mutate('/api/v1/tasks')
+        await mutate()
         setEditing(null)
         toast(task ? 'Task updated in Google Tasks.' : 'Task created in Google Tasks.', 'success')
       }}

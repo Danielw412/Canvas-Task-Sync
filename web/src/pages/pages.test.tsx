@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import type { ReactNode } from 'react'
 import { MemoryRouter, Route, Routes } from 'react-router-dom'
 import { SWRConfig } from 'swr'
@@ -98,10 +98,15 @@ const run: RunDetail = {
   ],
 }
 
-class EventSourceStub {
+class EventSourceStub extends EventTarget {
+  static instances: EventSourceStub[] = []
   onerror: (() => void) | null = null
-  addEventListener() {}
-  close() {}
+  close = vi.fn()
+
+  constructor(public url: string) {
+    super()
+    EventSourceStub.instances.push(this)
+  }
 }
 
 function jsonResponse(value: unknown, status = 200) {
@@ -121,6 +126,7 @@ function renderPage(node: ReactNode, path = '/') {
 
 beforeEach(() => {
   toast.mockReset()
+  EventSourceStub.instances = []
   vi.stubGlobal('EventSource', EventSourceStub)
 })
 
@@ -470,6 +476,7 @@ describe('operational pages', () => {
       '/runs/7',
     )
     expect(await screen.findByText('2 of 7 stages')).toBeVisible()
+    expect(EventSourceStub.instances).toHaveLength(0)
     fireEvent.click(screen.getByRole('button', { name: /Changes 1/ }))
     expect(screen.getByText('Create me')).toBeVisible()
     expect(screen.getByText('School')).toBeVisible()
@@ -478,6 +485,51 @@ describe('operational pages', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Apply 1 change' }))
     expect(screen.getByRole('dialog', { name: 'Apply 1 change?' })).toBeVisible()
     expect(screen.getByText(/no Google Task is deleted/i)).toBeVisible()
+  })
+
+  it('coalesces run events and closes and refreshes once on complete', async () => {
+    const fetch = vi.fn(async () => jsonResponse({ ...run, status: 'running' }))
+    vi.stubGlobal('fetch', fetch)
+    renderPage(<Routes><Route path="/runs/:runId" element={<RunDetailPage />} /></Routes>, '/runs/7')
+    await waitFor(() => expect(EventSourceStub.instances).toHaveLength(1))
+    const [source] = EventSourceStub.instances
+    expect(source.url).toBe('/api/v1/runs/7/events')
+
+    act(() => {
+      source.dispatchEvent(new Event('stage_completed'))
+      source.dispatchEvent(new Event('stage_completed'))
+      source.dispatchEvent(new Event('action_applied'))
+    })
+    expect(fetch).toHaveBeenCalledTimes(1)
+    await waitFor(() => expect(fetch).toHaveBeenCalledTimes(2))
+
+    fetch.mockImplementation(async () => jsonResponse(run))
+    act(() => {
+      source.dispatchEvent(new Event('run_completed'))
+      source.dispatchEvent(new MessageEvent('complete', { data: JSON.stringify({ run_id: 7, status: run.status }) }))
+      source.onerror?.()
+    })
+    expect(await screen.findByText('Ready to review')).toBeVisible()
+    expect(fetch).toHaveBeenCalledTimes(3)
+    expect(source.close).toHaveBeenCalledTimes(1)
+    expect(EventSourceStub.instances).toHaveLength(1)
+  })
+
+  it('closes a legacy stream on error and reads the terminal run once', async () => {
+    const fetch = vi.fn(async () => jsonResponse({ ...run, status: 'running' }))
+    vi.stubGlobal('fetch', fetch)
+    renderPage(<Routes><Route path="/runs/:runId" element={<RunDetailPage />} /></Routes>, '/runs/7')
+    await waitFor(() => expect(EventSourceStub.instances).toHaveLength(1))
+    const [source] = EventSourceStub.instances
+
+    fetch.mockImplementation(async () => jsonResponse(run))
+    act(() => source.onerror?.())
+    expect(await screen.findByText('Ready to review')).toBeVisible()
+    act(() => source.onerror?.())
+
+    expect(source.close).toHaveBeenCalledTimes(1)
+    expect(fetch).toHaveBeenCalledTimes(2)
+    expect(EventSourceStub.instances).toHaveLength(1)
   })
 
   it('shows the generated description and exact assignment link in plan details', async () => {

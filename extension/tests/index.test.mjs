@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict'
 import { readFile } from 'node:fs/promises'
 import test from 'node:test'
+import { runInNewContext } from 'node:vm'
 
 import { acquireWithMode, AcquisitionError } from '../src/lib/acquisition.js'
 import { DEFAULT_CONFIG, normalizeConfig, normalizeServerUrl, resolveMode } from '../src/lib/config.js'
@@ -25,21 +26,56 @@ const docs = registry.adapters.find((adapter) => adapter.sourceType === 'google_
 const sheets = registry.adapters.find((adapter) => adapter.sourceType === 'google_sheets')
 const readablePage = registry.adapters.find((adapter) => adapter.sourceType === 'web_page')
 
-test('Manifest V3 background worker parses and registers its listeners', async () => {
-  const listeners = []
+test('Manifest V3 background worker checks the queue without holding a claim open', async (t) => {
+  const listeners = new Map()
+  const register = (event) => ({ addListener: (listener) => listeners.set(event, listener) })
+  const alarms = []
+  let pairingToken = ''
   globalThis.chrome = {
     runtime: {
-      onInstalled: { addListener(listener) { listeners.push(listener) } },
-      onStartup: { addListener(listener) { listeners.push(listener) } },
-      onMessage: { addListener(listener) { listeners.push(listener) } },
+      onInstalled: register('installed'),
+      onStartup: register('startup'),
+      onMessage: register('message'),
     },
     alarms: {
-      create: async () => {},
-      onAlarm: { addListener(listener) { listeners.push(listener) } },
+      create: async (name, options) => alarms.push({ name, options }),
+      onAlarm: register('alarm'),
     },
+    storage: { local: { get: async () => ({ connectorConfig: { pairingToken } }) } },
   }
   await import('../src/background.js')
-  assert.equal(listeners.length, 4)
+  assert.equal(listeners.size, 4)
+
+  const paths = []
+  let status = { capture_requests: [{ state: 'completed' }] }
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    const parsed = new URL(url)
+    paths.push(`${parsed.pathname}${parsed.search}`)
+    return parsed.pathname.endsWith('/status') ? Response.json(status) : new Response(null, { status: 204 })
+  })
+  const alarm = { name: 'canvas-task-sync-capture-queue' }
+  const statusPath = '/api/v1/extension/status'
+  const claimPath = '/api/v1/extension/capture-requests/next?wait_seconds=0'
+
+  await listeners.get('startup')()
+  assert.deepEqual(alarms, [{ ...alarm, options: { periodInMinutes: 0.5 } }])
+  assert.deepEqual(paths, [])
+
+  pairingToken = 'pair-token'
+  await listeners.get('alarm')(alarm)
+  assert.deepEqual(paths.splice(0), [statusPath])
+
+  status = { capture_requests: [{ state: 'queued' }] }
+  await listeners.get('alarm')(alarm)
+  assert.deepEqual(paths.splice(0), [statusPath, claimPath])
+
+  status = {}
+  await listeners.get('alarm')(alarm)
+  assert.deepEqual(paths.splice(0), [statusPath, claimPath])
+
+  const result = await new Promise((resolve) => listeners.get('message')({ type: 'CTS_AUTO_WAKE' }, {}, resolve))
+  assert.deepEqual(result, { ok: true, value: { processed: 0 } })
+  assert.deepEqual(paths, [claimPath])
 })
 
 test('Manifest grants only the Google and loopback access needed for automatic capture', async () => {
@@ -48,9 +84,30 @@ test('Manifest grants only the Google and loopback access needed for automatic c
   assert.ok(manifest.permissions.includes('alarms'))
   assert.ok(manifest.host_permissions.includes('https://docs.google.com/*'))
   assert.deepEqual(manifest.optional_host_permissions, ['<all_urls>'])
-  assert.ok(manifest.content_scripts[0].matches.includes('http://localhost/*'))
+  assert.deepEqual(manifest.content_scripts[0].matches, ['127.0.0.1', 'localhost'].flatMap(
+    (host) => [8790, 8890, 8891].map((port) => `http://${host}:${port}/*`),
+  ))
   assert.equal(manifest.permissions.includes('cookies'), false)
   assert.equal(manifest.permissions.includes('history'), false)
+})
+
+test('The dashboard bridge wakes only after a same-origin capture request on a dashboard port', async () => {
+  const script = await readFile(new URL('../src/local-bridge.js', import.meta.url), 'utf8')
+  const messages = []
+  const chrome = { runtime: { sendMessage: async ({ type }) => messages.push(type) } }
+  let listener
+  const window = { addEventListener: (_, callback) => { listener = callback } }
+  runInNewContext(script, { chrome, window, location: new URL('http://localhost:8080') })
+  assert.equal(listener, undefined)
+
+  const location = new URL('http://127.0.0.1:8891')
+  runInNewContext(script, { chrome, window, location })
+  assert.deepEqual(messages, [])
+  const data = { source: 'canvas-task-sync-web', type: 'capture-requested' }
+  listener({ source: window, origin: 'http://localhost:8080', data })
+  assert.deepEqual(messages, [])
+  listener({ source: window, origin: location.origin, data })
+  assert.deepEqual(messages, ['CTS_AUTO_WAKE'])
 })
 
 test('Slides adapter preserves multi-slide ordering, IDs, rows, and roles', () => {

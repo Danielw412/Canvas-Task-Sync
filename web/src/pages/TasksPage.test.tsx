@@ -59,6 +59,10 @@ function response(value: unknown, status = 200) {
   return new Response(JSON.stringify(value), { status, headers: { 'Content-Type': 'application/json' } })
 }
 
+function readsOf(url: string) {
+  return vi.mocked(fetch).mock.calls.filter(([input, options]) => input === url && !options?.method).length
+}
+
 describe('TasksPage', () => {
   beforeEach(() => {
     toast.mockReset()
@@ -101,6 +105,19 @@ describe('TasksPage', () => {
     expect(screen.getByRole('radio', { name: /Completed/ })).toHaveTextContent('Completed 0')
   })
 
+  it('refreshes Google Tasks on request and skips focus and reconnect refreshes', async () => {
+    renderPage()
+    await screen.findByText('Existing task')
+
+    fireEvent.focus(window)
+    fireEvent(window, new Event('online'))
+    await waitFor(() => expect(readsOf('/api/v1/courses')).toBeGreaterThan(1))
+    expect(readsOf('/api/v1/tasks')).toBe(1)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Refresh' }))
+    await waitFor(() => expect(readsOf('/api/v1/tasks')).toBe(2))
+  })
+
   it('creates and edits Google-backed tasks', async () => {
     const { container } = renderPage()
     await screen.findByText('Existing task')
@@ -112,11 +129,13 @@ describe('TasksPage', () => {
     fireEvent.change(screen.getByLabelText('Description / notes'), { target: { value: 'Read pages 40–52.' } })
     fireEvent.click(screen.getByRole('button', { name: 'Create task' }))
     await waitFor(() => expect(fetch).toHaveBeenCalledWith('/api/v1/tasks', expect.objectContaining({ method: 'POST' })))
+    await waitFor(() => expect(readsOf('/api/v1/tasks')).toBe(2))
 
     fireEvent.click(await screen.findByText('Existing task'))
     const name = screen.getByLabelText('Task name')
     fireEvent.change(name, { target: { value: 'Edited task' } })
     fireEvent.click(screen.getByRole('button', { name: 'Save changes' }))
     await waitFor(() => expect(fetch).toHaveBeenCalledWith('/api/v1/tasks/logical-1', expect.objectContaining({ method: 'PUT' })))
+    await waitFor(() => expect(readsOf('/api/v1/tasks')).toBe(3))
   })
 })
