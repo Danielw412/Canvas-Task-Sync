@@ -4,6 +4,7 @@ import hashlib
 import json
 import re
 from collections import Counter
+from collections.abc import Iterable
 from datetime import date, timedelta
 
 from canvas_task_sync.gemini import normalized_text
@@ -507,7 +508,11 @@ class SyncPlanner:
             expected_notes = (
                 state_record.details
                 if state_record and state_record.manually_managed
-                else compose_task_notes(remote.notes, desired)
+                else compose_task_notes(
+                    remote.notes,
+                    desired,
+                    previous_details=state_record.details if state_record else None,
+                )
             )
             changed: list[str] = []
             if remote.title != desired.title:
@@ -721,10 +726,21 @@ def apply_sync_plan(
     tasklist_id: str,
     tasks_client: GoogleTasksClient,
     state: StateStore,
+    remote_tasks: Iterable[RemoteTask] | None = None,
 ) -> None:
+    """Write the reviewed actions to one task list and record them in local state.
+
+    The list is never re-read here: the caller already revalidated it, and listing every task
+    for each action was the bulk of an apply's API calls. ``remote_tasks`` is that snapshot.
+    An update that must merge into notes missing from it fetches only its own task.
+    """
     if plan.dry_run:
         raise RuntimeError("A dry-run plan cannot be applied.")
-    remote_by_id = {task.id: task for task in tasks_client.list_tasks(tasklist_id)}
+    remote_by_id = {
+        task.id: task
+        for task in remote_tasks or ()
+        if task.tasklist_id in (None, tasklist_id)
+    }
     for action in plan.actions:
         desired = action.desired
         if action.kind == SyncActionKind.CREATE and desired is not None:
@@ -744,10 +760,17 @@ def apply_sync_plan(
         elif action.kind == SyncActionKind.UPDATE and desired is not None:
             if not action.remote_task_id:
                 raise RuntimeError(f"Update for {desired.title} has no remote task ID.")
-            existing = remote_by_id.get(action.remote_task_id)
+            existing_state = state.get_record(desired.logical_id)
             notes = action.replacement_notes
             if notes is None:
-                notes = compose_task_notes(existing.notes if existing else "", desired)
+                existing = remote_by_id.get(action.remote_task_id) or tasks_client.get_task(
+                    tasklist_id, action.remote_task_id
+                )
+                notes = compose_task_notes(
+                    existing.notes,
+                    desired,
+                    previous_details=existing_state.details if existing_state else None,
+                )
             remote = tasks_client.update_task(
                 tasklist_id,
                 action.remote_task_id,
@@ -755,7 +778,6 @@ def apply_sync_plan(
                 notes=notes,
                 due_date=desired.due_date,
             )
-            existing_state = state.get_record(desired.logical_id)
             state.upsert_record(
                 _state_record(
                     desired,
