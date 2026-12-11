@@ -184,11 +184,15 @@ CANVAS_TASK_SYNC_AGENT_ROUTER_URL=http://127.0.0.1:8317
 CANVAS_TASK_SYNC_AGENT_ROUTER_KEY=<a client key from `tpr creds`>
 ```
 
-Claude turns then reach it through `ANTHROPIC_BASE_URL`/`ANTHROPIC_AUTH_TOKEN`, and Codex turns
-through a router model provider on its Responses API (`/v1`). No local `claude` or `codex` sign-in
-is needed, and **Test sign-in** lists the router's models instead (still no turn). Plain HTTP is
-accepted only for a router on this machine; use its `https` tailnet address otherwise. Remove both
-lines to go back to the local sign-ins.
+Turns then go to the router as plain HTTP requests: Claude on its Messages API
+(`/v1/messages`) and Codex on its Responses API (`/v1/responses`). No Claude Code or Codex
+process is started, so a turn begins at once and holds no extra memory, and the agenda check's
+read-only Canvas tools are served from the sync worker itself. No local `claude` or `codex`
+sign-in is needed, and **Test sign-in** lists the router's models instead (still no turn). Plain
+HTTP is accepted only for a router on this machine; use its `https` tailnet address otherwise
+(the system certificate store is used; a private CA is not supported). Remove both lines to go
+back to the local sign-ins. To keep the router but run turns through the agents' own SDKs as
+before, set `CANVAS_TASK_SYNC_AGENT_TRANSPORT=sdk`.
 
 Every agent gets the same prompt, the same screenshots, and the same candidate schema as Gemini,
 so evidence reconciliation, deadlines, identity, and planning are unchanged whichever one ran.
@@ -198,10 +202,10 @@ Canvas, Google, or Gemini secrets. Agenda text cannot pull in local files (`@pat
 not expanded). The agenda check below is the one turn that gets tools, and only its own
 read-only Canvas tools.
 
-Runs for different courses extract in parallel. Each turn is its own Claude Code or Codex process
-of a few hundred megabytes, so one worker runs at most three at once
+Runs for different courses extract in parallel. Through the SDKs each turn is its own Claude
+Code or Codex process of a few hundred megabytes, so one worker runs at most three at once
 (`CANVAS_TASK_SYNC_AGENT_CONCURRENCY` changes that); a further run waits for a free slot and says
-so in its progress. A new agent, model, or effort is a new extraction-cache key, so each agenda is
+so in its progress. Turns sent straight to a router hold no process and run at least six at once. A new agent, model, or effort is a new extraction-cache key, so each agenda is
 extracted once more after a switch; switching back reuses the earlier cached results.
 
 ### Canvas agenda verification (Claude and Codex)

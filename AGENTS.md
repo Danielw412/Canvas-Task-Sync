@@ -22,6 +22,12 @@ The web app and Chrome extension are control/acquisition layers around that same
   `run_structured` runs any other turn (`AgentTurnSpec`: prompt, schema, optional toolset) under
   the same rules; a toolset is served in-process only (an SDK MCP server for Claude, pre-approved
   by name under `dontAsk`; dynamic tools for Codex, whose request handler declines every approval).
+- `agent_router_backends.py` — the same two backends over plain HTTP, used whenever the token
+  proxy router is configured (`CANVAS_TASK_SYNC_AGENT_TRANSPORT=sdk` forces the SDK path):
+  Claude on the router's Messages API and Codex on its Responses API, streamed with `requests`
+  so a cancelled run stops within a poll interval. No CLI process, no SDK import, and the tool
+  loop runs in-process through `AgentToolset.call`. The router key goes only to the router, on
+  a session that ignores proxy and credential environment variables.
 - `agent_tools.py` — standard-library tool contract (`AgentTool`, `AgentToolset`): per-turn call
   budget, bounded results, serialized calls, and errors returned to the agent as text.
 - `agenda_verification.py` — the Claude/Codex agenda check between Canvas discovery and
@@ -38,7 +44,8 @@ The web app and Chrome extension are control/acquisition layers around that same
   checks that start no turn, the secret-free agent environment, and the concurrency setting.
   Also the optional token proxy router (`agent_router`, from `CANVAS_TASK_SYNC_AGENT_ROUTER_URL`
   and `CANVAS_TASK_SYNC_AGENT_ROUTER_KEY` in `.env`): when set, both agents send turns to it
-  (Claude via `ANTHROPIC_BASE_URL`/`ANTHROPIC_AUTH_TOKEN`, Codex via a router `model_provider`),
+  (directly over HTTP by default; through the SDKs, via `ANTHROPIC_BASE_URL`/
+  `ANTHROPIC_AUTH_TOKEN` and a router `model_provider`, when the transport is forced to `sdk`),
   and the status checks list the router's models instead of asking the local sign-ins.
 - `scheduling.py` — authoritative deadline/date policy and conversion from extracted candidates to deterministic draft tasks. Date bugs belong here. A row may state its own dates (`metadata.row_dates`, as a daily slide's heading does) instead of being walked from the start of the week, and the due date of the one Canvas assignment linked from a task's evidence fills in timing the source leaves unstated — never for an assessment, and never over a stated date or weekday.
 - `identity.py` — durable logical IDs and conservative matching across source edits/reordering. Never base primary identity on Gemini wording. Evidence is compared with dates stripped, and differing item numbers ("Unit 2" vs "Unit 3") never match.
@@ -170,7 +177,8 @@ New formats should do acquisition only, register through `create_source_adapter`
   Keep the pay-per-token keys out of their environment, keep the API-key refusals in both
   backends, and never copy `~/.claude` or `~/.codex` between machines. The router key goes only
   to the configured router (plain HTTP only on loopback) and is injected after the secrets are
-  blanked. Agents get no tools, MCP servers, plugins,
+  blanked; the direct HTTP backends send it nowhere else, start no process, and never read a
+  provider API key. Agents get no tools, MCP servers, plugins,
   user settings, or saved sessions, and never Canvas, Google, or Gemini secrets. The one
   exception is the agenda verifier's turn, which gets only `canvas_tools`: in-process, read-only,
   scoped to the configured course, and following only links it was shown.
