@@ -88,11 +88,54 @@ VAGUE_TIMING_PATTERN = re.compile(
 VAGUE_TIMING_REASON = "The source gives only vague timing for this item."
 WEEKDAY_DATE_CONFLICT_REASON = "The weekday and calendar date in the source evidence disagree."
 SEVERAL_DATES_REASON = "The source evidence names more than one date."
+SEVERAL_WEEKDAYS_REASON = (
+    "The source evidence names more than one weekday and none is clearly the deadline."
+)
+UNCLEAR_BY_INSTRUCTION_REASON = (
+    "The course instructions say to leave this item's due date unclear."
+)
 # Uncertainty the evidence itself causes. Every other uncertain reason means only that no
 # date was found, which does not withdraw a date an earlier sync already set.
 EVIDENCE_TIMING_REASONS = frozenset(
-    {VAGUE_TIMING_REASON, WEEKDAY_DATE_CONFLICT_REASON, SEVERAL_DATES_REASON}
+    {
+        VAGUE_TIMING_REASON,
+        WEEKDAY_DATE_CONFLICT_REASON,
+        SEVERAL_DATES_REASON,
+        SEVERAL_WEEKDAYS_REASON,
+        UNCLEAR_BY_INSTRUCTION_REASON,
+    }
 )
+# The model may return ``unclear`` only when the course's own instructions ask for it; any
+# other ``unclear`` is treated as no relation at all.
+UNCLEAR_INSTRUCTION_PATTERN = re.compile(
+    r"\b(?:unclear|uncertain|undated|no\s+due\s+date|without\s+a\s+due\s+date)\b",
+    re.IGNORECASE,
+)
+# "Due: Elements of Classical Conditioning" names a deadline even without a date: its row.
+DUE_LEAD_IN_PATTERN = re.compile(r"^\W*due\s*:", re.IGNORECASE)
+# "work on : Unit 6 Assignment 2" is progress on the work, not its completion.
+IN_PROGRESS_LEAD_PATTERN = re.compile(
+    r"^\s*(?:[-*•]|\d{1,2}[.)])?\s*"
+    r"(?:work(?:ing)?\s+on|start(?:ing)?|begin(?:ning)?|continu(?:e|ing)|"
+    r"keep\s+working\s+on)\b",
+    re.IGNORECASE,
+)
+# Alternatives ("either Tuesday or Wednesday") leave the student the earliest one.
+_WEEKDAY_NAMES = r"(?:monday|tuesday|wednesday|thursday|friday|saturday|sunday)"
+WEEKDAY_ALTERNATIVE_PATTERN = re.compile(
+    rf"\beither\s+(?:on\s+)?{_WEEKDAY_NAMES}\b"
+    rf"|\b{_WEEKDAY_NAMES}\b[^.;:()]{{0,20}}?\bor\s+(?:on\s+)?{_WEEKDAY_NAMES}\b",
+    re.IGNORECASE,
+)
+# A word that ties the weekday right after it to the deadline ("Quiz Tuesday", "due on Fri").
+# A bare "on" is a weaker tie ("review on Thursday"), used only when no strong one exists.
+_CUE_TAIL = r"[\s:,\-–—]*(?:(?:on|by|this|next)\s+)?$"
+WEEKDAY_DEADLINE_CUE_PATTERN = re.compile(
+    r"\b(?:due|by|until|before|deadline|submit(?:ted)?|turn(?:ed)?\s+in|"
+    rf"quiz(?:zes)?|test(?:s|ing)?|exam|midterm|final){_CUE_TAIL}",
+    re.IGNORECASE,
+)
+WEEKDAY_WEAK_CUE_PATTERN = re.compile(rf"\bon{_CUE_TAIL}", re.IGNORECASE)
 SAME_DAY_TIMING_PATTERN = re.compile(
     r"\b(?:today|tonight|end\s+of\s+(?:the\s+)?(?:class|period|day)|"
     r"(?:at|by)\s+midnight|closes?\s+at|due\s+(?:at|by)\s+\d)",
@@ -555,22 +598,57 @@ def _resolve_explicit_due(
     return UNSUPPORTED_EXPLICIT_DATE
 
 
-def _explicit_weekday_date(
-    source_text: str,
-    row_range: tuple[date, date] | None,
-    evidence_dates: set[date] | None = None,
-) -> date | None:
-    if row_range is None:
-        return None
-    matches = list(WEEKDAY_PATTERN.finditer(source_text))
-    if not matches:
-        return None
-    weekday = DAY_ALIASES[matches[-1].group(1).casefold()]
+@dataclass(frozen=True)
+class _WeekdayResolution:
+    due_date: date | None = None
+    # True when the evidence names several weekdays and none is clearly the deadline.
+    ambiguous: bool = False
+
+
+def _weekday_date(
+    weekday: int, row_range: tuple[date, date], evidence_dates: set[date] | None
+) -> date:
     # "Exam will be on Monday, 8/31" names a calendar Monday, not the next Monday.
     stated = sorted(value for value in evidence_dates or () if value.weekday() == weekday)
     if len(stated) == 1:
         return stated[0]
     return _on_or_after(row_range[0], weekday)
+
+
+def _explicit_weekday(
+    source_text: str,
+    row_range: tuple[date, date] | None,
+    evidence_dates: set[date] | None = None,
+) -> _WeekdayResolution:
+    """Return the weekday the evidence names as the deadline.
+
+    One weekday decides. Alternatives ("either on Tuesday or Wednesday") leave the earliest.
+    Otherwise the weekday a deadline word introduces ("Quiz Tuesday (review Monday)") wins,
+    and anything less clear stays uncertain instead of guessing.
+    """
+    if row_range is None:
+        return _WeekdayResolution()
+    matches = list(WEEKDAY_PATTERN.finditer(source_text))
+    weekdays = list(dict.fromkeys(DAY_ALIASES[match.group(1).casefold()] for match in matches))
+    if not weekdays:
+        return _WeekdayResolution()
+    if len(weekdays) == 1:
+        return _WeekdayResolution(_weekday_date(weekdays[0], row_range, evidence_dates))
+    if WEEKDAY_ALTERNATIVE_PATTERN.search(source_text):
+        return _WeekdayResolution(
+            min(_weekday_date(weekday, row_range, evidence_dates) for weekday in weekdays)
+        )
+    for cue in (WEEKDAY_DEADLINE_CUE_PATTERN, WEEKDAY_WEAK_CUE_PATTERN):
+        cued = {
+            DAY_ALIASES[match.group(1).casefold()]
+            for match in matches
+            if cue.search(source_text[max(0, match.start() - 40) : match.start()])
+        }
+        if len(cued) == 1:
+            return _WeekdayResolution(_weekday_date(cued.pop(), row_range, evidence_dates))
+        if cued:
+            break
+    return _WeekdayResolution(ambiguous=True)
 
 
 def _task_position(task: ExtractedTask, block: AgendaBlock) -> tuple[int, str, str]:
@@ -1051,18 +1129,57 @@ def build_draft_tasks(
                 continue
 
             is_assignment = block.role == BlockRole.ASSIGNMENTS
-            is_same_day_action = task.action_kind in course.source.extraction.same_day_action_kinds
+            # "work on Unit 6 Assignment 2" is progress, not a same-day completion.
+            is_same_day_action = task.action_kind in (
+                course.source.extraction.same_day_action_kinds
+            ) and not (
+                task.action_kind == ActionKind.COMPLETE
+                and IN_PROGRESS_LEAD_PATTERN.match(task.source_text)
+            )
             source_date = row_range[1] if row_range else None
             calendar_reference = source_date or agenda_reference
             evidence_dates = _calendar_dates_in_text(task.source_text, calendar_reference)
             # A weekday outside a dated row still belongs to the captured agenda week.
             agenda_week = (agenda_reference, agenda_reference) if agenda_reference else None
-            explicit_weekday = _explicit_weekday_date(
+            weekday_resolution = _explicit_weekday(
                 task.source_text, row_range or agenda_week, evidence_dates
             )
+            explicit_weekday = weekday_resolution.due_date
+            weekday_ambiguous = weekday_resolution.ambiguous
+            stated_in_evidence = (
+                _stated_timing(task.source_text)
+                if explicit_weekday is None and not weekday_ambiguous and not evidence_dates
+                else None
+            )
+            due_lead_in = bool(
+                DUE_LEAD_IN_PATTERN.match(task.source_text)
+                and explicit_weekday is None
+                and not weekday_ambiguous
+                and not evidence_dates
+                and stated_in_evidence is None
+                and not VAGUE_TIMING_PATTERN.search(task.source_text)
+            )
             relation = task.due_relation
+            if relation == DueRelation.UNCLEAR and not UNCLEAR_INSTRUCTION_PATTERN.search(
+                course.ai_instructions
+            ):
+                # Only the course's own instructions may leave a due date unclear.
+                relation = DueRelation.NONE
+            elif relation == DueRelation.UNCLEAR:
+                # Timing the evidence itself states is not unclear.
+                if evidence_dates:
+                    relation = DueRelation.EXPLICIT_DATE
+                elif stated_in_evidence is not None:
+                    relation = stated_in_evidence
+                elif due_lead_in:
+                    relation = DueRelation.SAME_DAY
             is_assessment = task.task_type in {TaskType.QUIZ, TaskType.TEST}
-            if explicit_weekday is None and relation != DueRelation.EXPLICIT_DATE:
+            unclear = relation == DueRelation.UNCLEAR
+            if (
+                explicit_weekday is None
+                and relation != DueRelation.EXPLICIT_DATE
+                and not unclear
+            ):
                 # A course's days-after rule outranks the same-day default for actions.
                 if is_assessment or (is_same_day_action and relation != DueRelation.DAYS_AFTER):
                     relation = DueRelation.SAME_DAY
@@ -1079,6 +1196,16 @@ def build_draft_tasks(
                 and relation == DueRelation.NONE
             ):
                 relation = DueRelation.NEXT_CLASS
+            if effective_classification == TaskClassification.CLASSWORK:
+                # Classwork the evidence gives a deadline ("Read chapters 1 and 2 for
+                # tomorrow", "Due: ...") is due then, whatever relation Gemini returned.
+                if stated_in_evidence is not None and relation not in {
+                    DueRelation.EXPLICIT_DATE,
+                    DueRelation.DAYS_AFTER,
+                }:
+                    relation = stated_in_evidence
+                elif due_lead_in:
+                    relation = DueRelation.SAME_DAY
             # A Canvas assignment linked from the task's own phrase carries the deadline the
             # teacher set. It replaces inferred timing only: a date or day the source states
             # still wins, and an assessment stays on the day it is given.
@@ -1095,7 +1222,10 @@ def build_draft_tasks(
                 or is_same_day_action
                 or is_assessment
                 or explicit_weekday is not None
+                or weekday_ambiguous
                 or canvas_due is not None
+                or stated_in_evidence is not None
+                or due_lead_in
             )
             if (
                 effective_classification == TaskClassification.CLASSWORK
@@ -1128,6 +1258,12 @@ def build_draft_tasks(
                     # The evidence states no timing of its own, so an explicit claim it cannot
                     # support gives way to the deadline the teacher set on the linked assignment.
                     explicit = None
+            if weekday_ambiguous and (explicit is None or explicit.due_date is None):
+                # Several weekdays and none clearly the deadline: keep it uncertain, never guess.
+                explicit = _ExplicitResolution(uncertain_reason=SEVERAL_WEEKDAYS_REASON)
+            elif unclear and explicit_weekday is None and canvas_due is None:
+                # The course says to leave such a due date unclear, like literal "TBD".
+                explicit = _ExplicitResolution(uncertain_reason=UNCLEAR_BY_INSTRUCTION_REASON)
             # Timing the evidence states outranks Gemini's relation and the row defaults:
             # "Closes at 9 pm" is due that day, and "bring it to class tomorrow" is not.
             stated_timing = None
@@ -1185,6 +1321,8 @@ def build_draft_tasks(
                         if stated_timing == DueRelation.SAME_DAY
                         else "Assessment scheduled on its agenda row"
                         if is_assessment
+                        else "Marked \"Due:\" in source evidence; due on its agenda row"
+                        if due_lead_in
                         else f"{task.action_kind.value} action due on its agenda row"
                     )
             elif relation == DueRelation.NEXT_CLASS:

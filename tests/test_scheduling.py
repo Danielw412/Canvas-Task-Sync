@@ -19,6 +19,9 @@ from canvas_task_sync.models import (
     TaskType,
 )
 from canvas_task_sync.scheduling import (
+    EVIDENCE_TIMING_REASONS,
+    SEVERAL_WEEKDAYS_REASON,
+    UNCLEAR_BY_INSTRUCTION_REASON,
     build_draft_tasks,
     find_agenda_range,
     row_date_ranges,
@@ -1089,3 +1092,285 @@ def test_date_stated_in_a_day_cell_wins_over_counting_from_the_week_heading():
 
     assert dates[("agenda", 1)] == (date(2026, 9, 21), date(2026, 9, 21))
     assert dates[("agenda", 2)] == (date(2026, 9, 22), date(2026, 9, 22))
+
+
+# Regression cases from audited runs. The week of Monday December 7, 2026: each weekday row
+# has a Learning Activities cell (c1) and an Assignments cell (c2).
+DECEMBER_WEEKDAYS = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday")
+
+
+def _december_capture(cells):
+    """``cells`` maps (row label, role) to text; rows are Monday..Friday, Dec 7-11, 2026."""
+    blocks = [
+        AgendaBlock(
+            anchor="header",
+            element_id="agenda",
+            kind="heading",
+            role=BlockRole.HEADER,
+            text="December 7-11, 2026",
+        )
+    ]
+    for row_index, label in enumerate(DECEMBER_WEEKDAYS, start=1):
+        for column_index, role in ((1, BlockRole.LEARNING), (2, BlockRole.ASSIGNMENTS)):
+            blocks.append(
+                AgendaBlock(
+                    anchor=f"table:agenda:r{row_index}:c{column_index}",
+                    element_id="agenda",
+                    kind="table_cell",
+                    role=role,
+                    row_index=row_index,
+                    column_index=column_index,
+                    row_label=label,
+                    text=cells.get((label, role), ""),
+                )
+            )
+    return SourceCapture(
+        source_key="canvas:course:week:2026-12-07",
+        source_url="https://canvas.example/course",
+        page_hash="fixture",
+        transcript="\n".join(block.text for block in blocks),
+        blocks=blocks,
+    )
+
+
+def _december_course(*, same_day=("bring", "present", "submit"), ai_instructions=""):
+    return CourseSettings.model_validate(
+        {
+            "name": "Fixture course",
+            "prefix": "FIX",
+            "task_list": "School",
+            "timezone": "America/New_York",
+            "meeting_days": ["mon", "tue", "wed", "thu", "fri"],
+            "ai_instructions": ai_instructions,
+            "source": {
+                "type": "google_slides",
+                "url": "https://docs.google.com/presentation/d/fixture/edit",
+                "page_id": "page",
+                "extraction": {"same_day_action_kinds": list(same_day)},
+            },
+        }
+    )
+
+
+def _december_task(label, role, source_text, **overrides):
+    row_index = DECEMBER_WEEKDAYS.index(label) + 1
+    column_index = 1 if role == BlockRole.LEARNING else 2
+    fields = {
+        "source_anchor": f"table:agenda:r{row_index}:c{column_index}",
+        "source_text": source_text,
+        "row_label": label,
+        "classification": TaskClassification.CLASSWORK,
+        "action_kind": ActionKind.OTHER,
+        "title_stem": "Agenda item",
+        "due_relation": DueRelation.NONE,
+        "confidence": Confidence.HIGH,
+    }
+    return ExtractedTask(**{**fields, **overrides})
+
+
+def _schedule(course, cells, tasks):
+    return build_draft_tasks(
+        course_id="fixture",
+        course=course,
+        capture=_december_capture(cells),
+        tasks=tasks,
+        today=date(2026, 12, 1),
+    )
+
+
+@pytest.mark.parametrize(
+    ("label", "source_text", "action", "expected", "basis"),
+    [
+        (
+            "Monday",
+            "Read chapters 1 and 2 of Sound and Sense for tomorrow",
+            ActionKind.READ,
+            date(2026, 12, 8),
+            "Next class stated in source evidence",
+        ),
+        (
+            "Tuesday",
+            "annotate all poems in Poetry Packet 2 for start of class tomorrow",
+            ActionKind.COMPLETE,
+            date(2026, 12, 9),
+            "Next class stated in source evidence",
+        ),
+        (
+            "Wednesday",
+            "Annotate poetry handout for tomorrow",
+            ActionKind.COMPLETE,
+            date(2026, 12, 10),
+            "Next class stated in source evidence",
+        ),
+        (
+            "Thursday",
+            "Due: Elements of Classical Conditioning [above]",
+            ActionKind.COMPLETE,
+            date(2026, 12, 10),
+            "Marked \"Due:\" in source evidence; due on its agenda row",
+        ),
+    ],
+)
+def test_learning_activity_with_stated_timing_is_not_dropped(
+    label, source_text, action, expected, basis
+):
+    task = _december_task(
+        label, BlockRole.LEARNING, source_text, action_kind=action, title_stem="Homework"
+    )
+    drafts, uncertain, ignored = _schedule(
+        _december_course(), {(label, BlockRole.LEARNING): source_text}, [task]
+    )
+
+    assert not uncertain
+    assert not ignored
+    assert [(draft.due_date, draft.due_basis) for draft in drafts] == [(expected, basis)]
+
+
+def test_learning_activity_without_timing_is_still_ordinary_classwork():
+    text = "Discuss the poem in small groups"
+    task = _december_task("Monday", BlockRole.LEARNING, text, action_kind=ActionKind.PRACTICE)
+    drafts, _, ignored = _schedule(
+        _december_course(), {("Monday", BlockRole.LEARNING): text}, [task]
+    )
+
+    assert not drafts
+    assert [item.reason for item in ignored] == ["Ordinary classwork has no supported deadline."]
+
+
+LEWIS = "Unit 6 Lewis structures packet"
+
+
+def test_course_instruction_can_leave_a_due_date_unclear():
+    course = _december_course(ai_instructions="put due date unclear if its unclear")
+    task = _december_task(
+        "Monday",
+        BlockRole.ASSIGNMENTS,
+        LEWIS,
+        classification=TaskClassification.HOMEWORK,
+        action_kind=ActionKind.COMPLETE,
+        title_stem="Lewis structures packet",
+        due_relation=DueRelation.UNCLEAR,
+    )
+    drafts, uncertain, ignored = _schedule(
+        course, {("Monday", BlockRole.ASSIGNMENTS): LEWIS}, [task]
+    )
+
+    assert not uncertain and not ignored
+    (draft,) = drafts
+    assert draft.due_date is None
+    assert draft.due_uncertain is True
+    assert draft.due_uncertain_reason == UNCLEAR_BY_INSTRUCTION_REASON
+    # Like literal "TBD", this withdraws a fake date an earlier sync set.
+    assert UNCLEAR_BY_INSTRUCTION_REASON in EVIDENCE_TIMING_REASONS
+
+
+def test_unclear_without_a_course_instruction_keeps_the_normal_default():
+    task = _december_task(
+        "Monday",
+        BlockRole.ASSIGNMENTS,
+        LEWIS,
+        classification=TaskClassification.HOMEWORK,
+        action_kind=ActionKind.COMPLETE,
+        due_relation=DueRelation.UNCLEAR,
+    )
+    drafts, _, _ = _schedule(
+        _december_course(), {("Monday", BlockRole.ASSIGNMENTS): LEWIS}, [task]
+    )
+
+    assert [(draft.due_date, draft.due_uncertain) for draft in drafts] == [
+        (date(2026, 12, 8), False)
+    ]
+
+
+def test_unclear_yields_to_timing_the_evidence_states():
+    course = _december_course(ai_instructions="put due date unclear if its unclear")
+    text = "Lewis structures packet due Thursday"
+    task = _december_task(
+        "Monday",
+        BlockRole.ASSIGNMENTS,
+        text,
+        classification=TaskClassification.HOMEWORK,
+        due_relation=DueRelation.UNCLEAR,
+    )
+    drafts, _, _ = _schedule(course, {("Monday", BlockRole.ASSIGNMENTS): text}, [task])
+
+    assert [(draft.due_date, draft.due_uncertain) for draft in drafts] == [
+        (date(2026, 12, 10), False)
+    ]
+
+
+@pytest.mark.parametrize(
+    ("source_text", "expected"),
+    [
+        # Alternatives leave the earliest day, not the last one named.
+        ("You may test either on Tuesday or Wednesday.", date(2026, 12, 8)),
+        ("Test Wednesday or Tuesday", date(2026, 12, 8)),
+        # The day a deadline word introduces wins over another day mentioned in passing.
+        ("Quiz Tuesday (review Monday)", date(2026, 12, 8)),
+        ("Review on Thursday; quiz Friday", date(2026, 12, 11)),
+        # Nothing says which day is the deadline: uncertain rather than a guess.
+        ("Stations Tuesday and Thursday", None),
+        ("Quiz Tuesday, retake quiz Thursday", None),
+    ],
+)
+def test_several_weekdays_in_one_phrase(source_text, expected):
+    task = _december_task(
+        "Monday",
+        BlockRole.ASSIGNMENTS,
+        source_text,
+        classification=TaskClassification.HOMEWORK,
+        task_type=TaskType.QUIZ,
+        title_stem="Unit quiz",
+        due_relation=DueRelation.SAME_DAY,
+    )
+    drafts, uncertain, _ = _schedule(
+        _december_course(), {("Monday", BlockRole.ASSIGNMENTS): source_text}, [task]
+    )
+
+    assert not uncertain
+    (draft,) = drafts
+    assert draft.due_date == expected
+    if expected is None:
+        assert draft.due_uncertain is True
+        assert draft.due_uncertain_reason == SEVERAL_WEEKDAYS_REASON
+
+
+def test_row_weekday_with_a_due_weekday_uses_the_due_weekday():
+    text = "Monday: lab worksheet due Wednesday"
+    task = _december_task(
+        "Monday",
+        BlockRole.ASSIGNMENTS,
+        text,
+        classification=TaskClassification.HOMEWORK,
+        action_kind=ActionKind.COMPLETE,
+    )
+    drafts, _, _ = _schedule(
+        _december_course(), {("Monday", BlockRole.ASSIGNMENTS): text}, [task]
+    )
+
+    assert [draft.due_date for draft in drafts] == [date(2026, 12, 9)]
+
+
+def test_work_on_is_not_a_same_day_completion():
+    course = _december_course(same_day=("bring", "present", "submit", "complete"))
+    work_on = "work on : Unit 6 Assignment 2 (Unit 5&6 Review)"
+    finish = "Complete Unit 6 Assignment 3"
+    tasks = [
+        _december_task(
+            "Monday",
+            BlockRole.ASSIGNMENTS,
+            text,
+            classification=TaskClassification.HOMEWORK,
+            action_kind=ActionKind.COMPLETE,
+            title_stem=title,
+        )
+        for text, title in ((work_on, "Unit 6 Assignment 2"), (finish, "Unit 6 Assignment 3"))
+    ]
+    drafts, _, _ = _schedule(
+        course, {("Monday", BlockRole.ASSIGNMENTS): f"{work_on}\n{finish}"}, tasks
+    )
+
+    by_title = {draft.title: draft.due_date for draft in drafts}
+    # Not due on its own row: the normal next-class default applies.
+    assert by_title["[FIX] Unit 6 Assignment 2"] == date(2026, 12, 8)
+    assert by_title["[FIX] Unit 6 Assignment 3"] == date(2026, 12, 7)

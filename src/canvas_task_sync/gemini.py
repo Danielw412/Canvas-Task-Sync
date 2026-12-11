@@ -24,7 +24,7 @@ from canvas_task_sync.models import (
     UncertainItem,
 )
 
-EXTRACTOR_VERSION = "visual-agenda-v13-daily-slides-and-day-offsets"
+EXTRACTOR_VERSION = "visual-agenda-v14-unclear-due-relation"
 TASK_LIST_ADAPTER = TypeAdapter(list[GeminiTaskCandidate])
 MIN_GEMINI_DELAY_SECONDS = 10.0
 MAX_OUTPUT_TOKENS = 16_384
@@ -467,11 +467,17 @@ Rules:
   Include the section name or acronym in each title and copy only that section's
   exact source phrase into source_text.
 - Return homework plus classwork only when it has an explicit deadline or says to bring, present,
-  or submit something.
+  or submit something. Work given timing such as "for tomorrow", "next class", or "tonight", or
+  introduced by "Due:", has a deadline even in a learning-activities column.
 - Practice done during class, including identifying hypotheses or working through released AP FRQs,
   is ordinary classwork and must not become a task unless the source gives it a deadline.
-- When work has no stated deadline, use next_class, unless a days_after rule below applies;
-  never leave homework timing as none.
+- When work has no stated deadline, use next_class, unless a days_after rule below applies
+  or the course-specific instructions say to leave such a due date unclear; never leave
+  homework timing as none.
+- Use due_relation=unclear only when the course-specific instructions direct that an item's
+  due date be left unclear (for example "put due date unclear if it's unclear") and the source
+  states no date, weekday, or timing such as "tomorrow" for that item. Never use unclear
+  otherwise. Application code then creates the task without a due date and marks it uncertain.
 - When the course-specific instructions or the source say work is due a number of days after
   it is assigned (for example "due 2 days after the assignment"), use due_relation=days_after
   with due_offset_days set to that number. Set due_offset_unit=class_days only when they count
