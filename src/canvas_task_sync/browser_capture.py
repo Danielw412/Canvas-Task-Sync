@@ -576,6 +576,30 @@ class BrowserCaptureBroker:
                 )
             return record.capture.model_copy(deep=True)
 
+    def fresh_status(
+        self,
+        source_type: str,
+        resource_id: str,
+        *,
+        max_age_seconds: int | None = None,
+    ) -> BrowserCaptureStatus | None:
+        """Metadata of the capture ``get`` would return, or None when it would raise.
+
+        Copies no capture content (``get`` deep-copies every item and base64 screenshot),
+        and never evicts: a caller that only asks whether a source is ready should not
+        change what a later ``get`` finds.
+        """
+        now = datetime.now(UTC)
+        with self._lock:
+            self._prune(now)
+            record = self._records.get((source_type, resource_id))
+            if record is None:
+                return None
+            allowed_age = min(max_age_seconds or self.ttl_seconds, self.ttl_seconds)
+            if now - record.received_at > timedelta(seconds=allowed_age):
+                return None
+            return self._status(record)
+
     def list_statuses(self) -> list[BrowserCaptureStatus]:
         now = datetime.now(UTC)
         with self._lock:
