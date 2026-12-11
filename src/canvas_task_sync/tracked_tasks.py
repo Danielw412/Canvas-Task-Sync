@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Callable
+import threading
+import time
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlparse
 
@@ -19,6 +22,30 @@ from canvas_task_sync.web_models import (
 
 CANVAS_ASSIGNMENT_PATH = re.compile(r"/courses/(?P<course_id>\d+)/assignments/(?P<id>\d+)")
 
+# How long one full read of Google Tasks answers later requests. The dashboard asks again
+# on every tab focus, and a full read is ~11 paged requests per thousand tasks; a burst of
+# requests should share one. Writes this process makes invalidate it immediately.
+REMOTE_SNAPSHOT_SECONDS = 10.0
+
+RemoteKey = tuple[str, str]
+
+
+@dataclass(frozen=True)
+class _RemoteSnapshot:
+    taken_at: float
+    tasklist_ids: frozenset[str]
+    # The mapped tasks it was read for. A record mapped since (a sync just created it)
+    # is not in it, so a request that needs one reads again instead of calling it missing.
+    record_keys: frozenset[RemoteKey]
+    remote_by_key: dict[RemoteKey, RemoteTask]
+
+    def covers(self, tasklist_ids: set[str], record_keys: set[RemoteKey], now: float) -> bool:
+        return (
+            now - self.taken_at < REMOTE_SNAPSHOT_SECONDS
+            and tasklist_ids <= self.tasklist_ids
+            and record_keys <= self.record_keys
+        )
+
 
 class TrackedTaskReader:
     """Read canonical Task Sync mappings and merge their live Google Task status."""
@@ -35,6 +62,10 @@ class TrackedTaskReader:
         # put ~14 MB back into a web process that may never touch Google Tasks.
         self._credentials_loader = credentials_loader
         self._tasks_client_factory = tasks_client_factory
+        self._state_lock = threading.Lock()
+        self._fetch_lock = threading.Lock()
+        self._generation = 0
+        self._snapshot: _RemoteSnapshot | None = None
 
     @property
     def credentials_loader(self) -> Callable[..., Any]:
@@ -47,6 +78,7 @@ class TrackedTaskReader:
     @credentials_loader.setter
     def credentials_loader(self, loader: Callable[..., Any]) -> None:
         self._credentials_loader = loader
+        self.invalidate()
 
     @property
     def tasks_client_factory(self) -> Callable[[Any], Any]:
@@ -59,6 +91,7 @@ class TrackedTaskReader:
     @tasks_client_factory.setter
     def tasks_client_factory(self, factory: Callable[[Any], Any]) -> None:
         self._tasks_client_factory = factory
+        self.invalidate()
 
     def list(
         self,
@@ -90,25 +123,95 @@ class TrackedTaskReader:
             ),
         )
 
+    def invalidate(self) -> None:
+        """Forget the shared Google Tasks read. Call after any write to Google Tasks."""
+        with self._state_lock:
+            self._generation += 1
+            self._snapshot = None
+
     def get(self, logical_id: str) -> TrackedTaskView | None:
         with StateStore(self.settings.resolved_state_path, writable=False) as state:
             record = state.get_record(logical_id)
         if record is None:
             return None
-        return self._views([record])[0]
-
-    def _views(self, records: list[StateRecord]) -> list[TrackedTaskView]:
-        if not records:
-            return []
-        tasklist_ids = sorted({record.tasklist_id for record in records if record.tasklist_id})
-        remote_by_key: dict[tuple[str, str], RemoteTask] = {}
+        if not record.tasklist_id or not record.google_task_id:
+            return self._views([record])[0]
+        key = (record.tasklist_id, record.google_task_id)
+        snapshot = self._fresh_snapshot({key[0]}, {key})
+        if snapshot is not None:
+            return self._view(record, snapshot.remote_by_key.get(key), remote_status_available=True)
+        # One task needs one request, not a read of every task in its list.
+        remote: RemoteTask | None = None
         remote_status_available = True
         try:
             credentials = self.credentials_loader(self.settings.root_dir, interactive=False)
             client = self.tasks_client_factory(credentials)
-            for tasklist_id in tasklist_ids:
+            remote = client.get_task(*key)
+        except (GoogleTasksError, RuntimeError) as error:
+            if not _is_not_found(error):
+                remote_status_available = False
+        return self._view(record, remote, remote_status_available=remote_status_available)
+
+    def _fresh_snapshot(
+        self, tasklist_ids: set[str], record_keys: set[RemoteKey]
+    ) -> _RemoteSnapshot | None:
+        now = time.monotonic()
+        with self._state_lock:
+            snapshot = self._snapshot
+            if snapshot is None:
+                return None
+            if now - snapshot.taken_at >= REMOTE_SNAPSHOT_SECONDS:
+                self._snapshot = None
+                return None
+            return snapshot if snapshot.covers(tasklist_ids, record_keys, now) else None
+
+    def _remote_tasks(
+        self, tasklist_ids: set[str], record_keys: set[RemoteKey]
+    ) -> dict[RemoteKey, RemoteTask]:
+        snapshot = self._fresh_snapshot(tasklist_ids, record_keys)
+        if snapshot is not None:
+            return snapshot.remote_by_key
+        # Serialized so concurrent requests wait for one read instead of each starting one.
+        with self._fetch_lock:
+            snapshot = self._fresh_snapshot(tasklist_ids, record_keys)
+            if snapshot is not None:
+                return snapshot.remote_by_key
+            with self._state_lock:
+                generation = self._generation
+            started = time.monotonic()
+            credentials = self.credentials_loader(self.settings.root_dir, interactive=False)
+            client = self.tasks_client_factory(credentials)
+            remote_by_key: dict[RemoteKey, RemoteTask] = {}
+            for tasklist_id in sorted(tasklist_ids):
                 for remote in client.list_tasks(tasklist_id):
-                    remote_by_key[(tasklist_id, remote.id)] = remote
+                    # Notes are never shown from here; do not hold them in the snapshot.
+                    remote_by_key[(tasklist_id, remote.id)] = (
+                        remote.model_copy(update={"notes": ""}) if remote.notes else remote
+                    )
+            with self._state_lock:
+                # A write that landed while this read was in flight may be missing from it:
+                # answer this request with it, but do not let later requests reuse it.
+                if generation == self._generation:
+                    self._snapshot = _RemoteSnapshot(
+                        taken_at=started,
+                        tasklist_ids=frozenset(tasklist_ids),
+                        record_keys=frozenset(record_keys),
+                        remote_by_key=remote_by_key,
+                    )
+            return remote_by_key
+
+    def _views(self, records: list[StateRecord]) -> list[TrackedTaskView]:
+        if not records:
+            return []
+        tasklist_ids = {record.tasklist_id for record in records if record.tasklist_id}
+        remote_by_key: dict[RemoteKey, RemoteTask] = {}
+        remote_status_available = True
+        try:
+            if tasklist_ids:
+                remote_by_key = self._remote_tasks(tasklist_ids, _record_keys(records))
+            else:
+                # Nothing to read, but an unusable Google authorization still reports as such.
+                self.credentials_loader(self.settings.root_dir, interactive=False)
         except (GoogleTasksError, RuntimeError):
             remote_status_available = False
         return [
@@ -187,6 +290,22 @@ class TrackedTaskReader:
             ),
             canvas=canvas,
         )
+
+
+def _record_keys(records: Iterable[StateRecord]) -> set[RemoteKey]:
+    return {
+        (record.tasklist_id, record.google_task_id)
+        for record in records
+        if record.tasklist_id and record.google_task_id
+    }
+
+
+def _is_not_found(error: BaseException) -> bool:
+    """Whether Google answered 404 for the task, as opposed to not answering at all."""
+    cause = error.__cause__
+    response = getattr(cause, "resp", None)
+    status = getattr(response, "status", None) or getattr(cause, "status_code", None)
+    return str(status) == "404"
 
 
 def _display_title(title: str, prefix: str) -> str:
