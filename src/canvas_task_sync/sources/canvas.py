@@ -6,10 +6,14 @@ import json
 import os
 import re
 from bisect import bisect_right
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from html.parser import HTMLParser
+from itertools import islice
+from queue import SimpleQueue
+from threading import local
 from typing import Any
 from urllib.parse import quote, urljoin, urlparse
 from zoneinfo import ZoneInfo
@@ -135,6 +139,7 @@ THIS_WEEK_RE = re.compile(
 CANVAS_ASSIGNMENT_PATH_RE = re.compile(r"/courses/\d+/assignments/\d+(?:/|$)")
 # A page URL slug starts with a letter or digit, so "." and ".." never reach an API path.
 PAGE_SLUG_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.%-]{0,254}")
+MAX_DISCOVERY_WORKERS = 8
 # A course may embed a few published decks; each viewer page is fetched in full.
 MAX_EMBEDDED_DECKS = 3
 # A deck is a daily agenda only when several slides carry class-day headings.
@@ -999,9 +1004,32 @@ class CanvasApiClient:
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.session = session or requests.Session()
+        self._owns_session = session is None
+        self._worker = local()
         self.session.headers.update(
             {"Authorization": f"Bearer {token}", "Accept": "application/json"}
         )
+
+    @contextlib.contextmanager
+    def discovery_pool(self) -> Iterator[ThreadPoolExecutor]:
+        worker_sessions: SimpleQueue[requests.Session] = SimpleQueue()
+
+        def initialize() -> None:
+            if self._owns_session:
+                # Keep connection reuse without sharing mutable Session state across workers.
+                session = requests.Session()
+                session.headers.update(self.session.headers)
+                self._worker.session = session
+                worker_sessions.put(session)
+
+        try:
+            with ThreadPoolExecutor(
+                max_workers=MAX_DISCOVERY_WORKERS, initializer=initialize
+            ) as executor:
+                yield executor
+        finally:
+            while not worker_sessions.empty():
+                worker_sessions.get_nowait().close()
 
     def _url(self, path_or_url: str) -> str:
         url = urljoin(f"{self.base_url}/", path_or_url)
@@ -1017,16 +1045,18 @@ class CanvasApiClient:
         return url
 
     def get(self, path_or_url: str, *, params: Any = None) -> Any:
-        response = self.session.get(self._url(path_or_url), params=params, timeout=30)
+        session = getattr(self._worker, "session", self.session)
+        response = session.get(self._url(path_or_url), params=params, timeout=30)
         response.raise_for_status()
         return response.json()
 
     def list(self, path_or_url: str, *, params: Any = None) -> list[dict[str, Any]]:
+        session = getattr(self._worker, "session", self.session)
         url = self._url(path_or_url)
         values: list[dict[str, Any]] = []
         current_params = params
         while url:
-            response = self.session.get(url, params=current_params, timeout=30)
+            response = session.get(url, params=current_params, timeout=30)
             response.raise_for_status()
             page = response.json()
             if not isinstance(page, list):
@@ -1112,65 +1142,94 @@ class CanvasAgendaSource:
         return CanvasDocument(key, kind, title, body, html_url, context, updated_on)
 
     def _discover(self) -> tuple[list[CanvasDocument], list[str]]:
+        with self.client.discovery_pool() as executor:
+            documents, warnings = self._discover_documents(executor)
+        self.documents = documents
+        self.discovery_warnings = warnings
+        self.discovered = True
+        return documents, warnings
+
+    def _discover_documents(
+        self, executor: ThreadPoolExecutor
+    ) -> tuple[list[CanvasDocument], list[str]]:
         prefix = f"/api/v1/courses/{self.course_id}"
         documents: list[CanvasDocument] = []
         warnings: list[str] = []
         queued: list[tuple[str, str]] = []
         seen_endpoints: set[str] = set()
+        seen_documents: set[tuple[str, str]] = set()
+        payloads: dict[str, dict[str, Any]] = {}
 
         def add(payload: dict[str, Any], kind: str, context: str = "") -> None:
             document = self._document(payload, kind, context)
-            if document and all(
-                existing.key != document.key or existing.kind != document.kind
-                for existing in documents
-            ):
+            if document and (document.kind, document.key) not in seen_documents:
+                seen_documents.add((document.kind, document.key))
                 documents.append(document)
                 for link in _document_links(document.body, self.base_url, self.course_id):
                     queued.append((link, f"linked from {document.title}"))
 
-        def optional(label: str, callback: Any) -> Any:
+        def optional(
+            callback: Callable[..., Any], *args: Any, **kwargs: Any
+        ) -> tuple[Any, str | None]:
             try:
-                return callback()
+                return callback(*args, **kwargs), None
             except (requests.RequestException, ValueError, CanvasSourceError) as error:
-                warnings.append(f"{label}: {type(error).__name__}")
-                return None
+                return None, type(error).__name__
 
-        front = optional("front page", lambda: self.client.get(f"{prefix}/front_page"))
+        def record(label: str, result: tuple[Any, str | None]) -> Any:
+            value, error = result
+            if error is not None:
+                warnings.append(f"{label}: {error}")
+            return value
+
+        front_read = executor.submit(optional, self.client.get, f"{prefix}/front_page")
+        course_read = executor.submit(
+            optional, self.client.get, prefix, params=[("include[]", "syllabus_body")]
+        )
+        modules_read = executor.submit(
+            optional,
+            self.client.list,
+            f"{prefix}/modules",
+            params=[("include[]", "items"), ("per_page", 100)],
+        )
+        pages_read = executor.submit(
+            optional,
+            self.client.list,
+            f"{prefix}/pages",
+            params=[("include[]", "body"), ("per_page", 100)],
+        )
+        assignments_read = executor.submit(
+            optional, self.client.list, f"{prefix}/assignments", params={"per_page": 100}
+        )
+
+        # Only the caller processes results, in the original discovery and warning order.
+        front = record("front page", front_read.result())
         if isinstance(front, dict):
+            payloads[f"{prefix}/front_page"] = front
             add(front, "front_page")
 
-        course = optional(
-            "syllabus",
-            lambda: self.client.get(prefix, params=[("include[]", "syllabus_body")]),
-        )
+        course = record("syllabus", course_read.result())
         if isinstance(course, dict) and course.get("syllabus_body"):
             add(course, "syllabus")
 
-        modules = (
-            optional(
-                "modules",
-                lambda: self.client.list(
-                    f"{prefix}/modules",
-                    params=[("include[]", "items"), ("per_page", 100)],
-                ),
+        modules = record("modules", modules_read.result()) or []
+        module_reads = {
+            index: executor.submit(
+                optional,
+                self.client.list,
+                f"{prefix}/modules/{module.get('id')}/items",
+                params={"per_page": 100},
             )
-            or []
-        )
+            for index, module in enumerate(modules)
+            if not isinstance(module.get("items"), list)
+        }
         self.modules = []
-        for module in modules:
+        for index, module in enumerate(modules):
             module_context = str(module.get("name") or "")
             items = module.get("items")
-            if not isinstance(items, list):
-                module_id = module.get("id")
-                items = (
-                    optional(
-                        f"module {module.get('id')} items",
-                        lambda module_id=module_id: self.client.list(
-                            f"{prefix}/modules/{module_id}/items", params={"per_page": 100}
-                        ),
-                    )
-                    or []
-                )
+            if index in module_reads:
+                items = record(f"module {module.get('id')} items", module_reads[index].result())
+                items = items or []
             self.modules.append(
                 {
                     "id": str(module.get("id") or ""),
@@ -1191,54 +1250,55 @@ class CanvasAgendaSource:
                         (f"{prefix}/pages/{quote(str(item['page_url']), safe='')}", module_context)
                     )
 
-        pages = (
-            optional(
-                "pages",
-                lambda: self.client.list(f"{prefix}/pages", params={"per_page": 100}),
-            )
-            or []
-        )
+        pages = record("pages", pages_read.result()) or []
         for page in pages:
-            if page.get("body"):
-                add(page, "page")
-            elif page.get("url"):
-                queued.append(
-                    (
-                        f"{prefix}/pages/{quote(str(page['url']), safe='')}",
-                        str(page.get("title") or ""),
-                    )
-                )
+            if page.get("url"):
+                endpoint = f"{prefix}/pages/{quote(str(page['url']), safe='')}"
+                # A body from the listing stands in for the detail request at its queue position.
+                if str(page.get("body") or "").strip():
+                    payloads.setdefault(endpoint, page)
+                queued.append((endpoint, str(page.get("title") or "")))
 
-        assignments = (
-            optional(
-                "assignments",
-                lambda: self.client.list(f"{prefix}/assignments", params={"per_page": 100}),
-            )
-            or []
-        )
+        assignments = record("assignments", assignments_read.result()) or []
         for assignment in assignments:
             if assignment.get("id") is not None:
-                self._assignments[str(assignment["id"])] = assignment
+                assignment_id = str(assignment["id"])
+                self._assignments[assignment_id] = assignment
+                payloads[f"{prefix}/assignments/{assignment_id}"] = assignment
             if assignment.get("quiz_id") is not None:
                 self._quiz_assignments[str(assignment["quiz_id"])] = assignment
             if assignment.get("description"):
                 add(assignment, "assignment")
 
+        def pending(wave: list[tuple[str, str]]) -> Iterator[tuple[str, str]]:
+            for endpoint, context in wave:
+                normalized = _internal_api_url(endpoint, self.base_url, self.course_id)
+                if normalized and normalized not in seen_endpoints:
+                    seen_endpoints.add(normalized)
+                    yield normalized, context
+
         while queued and len(documents) < self.max_documents:
-            endpoint, context = queued.pop(0)
-            normalized = _internal_api_url(endpoint, self.base_url, self.course_id)
-            if not normalized or normalized in seen_endpoints:
-                continue
-            seen_endpoints.add(normalized)
-            payload = optional(
-                "linked Canvas content", lambda endpoint=normalized: self.client.get(endpoint)
-            )
-            if isinstance(payload, dict):
-                kind = "assignment" if "/assignments/" in normalized else "page"
-                add(payload, kind, context)
-        self.documents = documents
-        self.discovery_warnings = warnings
-        self.discovered = True
+            wave, queued = queued, []
+            endpoints = pending(wave)
+            # Each result could fill a slot. Read further only if deduplication, empty
+            # content, or a failed read leaves room, so the same warnings survive the cap.
+            while len(documents) < self.max_documents:
+                batch = list(islice(endpoints, self.max_documents - len(documents)))
+                if not batch:
+                    break
+                reads = {
+                    endpoint: executor.submit(optional, self.client.get, endpoint)
+                    for endpoint, _ in batch
+                    if endpoint not in payloads
+                }
+                for endpoint, context in batch:
+                    if endpoint in reads:
+                        payload = record("linked Canvas content", reads[endpoint].result())
+                    else:
+                        payload = payloads[endpoint]
+                    if isinstance(payload, dict):
+                        kind = "assignment" if "/assignments/" in endpoint else "page"
+                        add(payload, kind, context)
         return documents, warnings
 
     def ensure_discovered(self) -> None:
