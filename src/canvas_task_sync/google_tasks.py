@@ -46,9 +46,14 @@ class GoogleTasksClient:
             credentials=credentials,
             cache_discovery=False,
         )
+        # One listing serves every list this client resolves: a client lives for one run,
+        # and the lists a run needs do not appear or get renamed while it runs.
+        self._task_lists: list[dict[str, Any]] | None = None
 
-    def resolve_task_list(self, title: str) -> tuple[str, str]:
-        matches: list[dict[str, Any]] = []
+    def _all_task_lists(self) -> list[dict[str, Any]]:
+        if self._task_lists is not None:
+            return self._task_lists
+        items: list[dict[str, Any]] = []
         page_token: str | None = None
         try:
             while True:
@@ -57,17 +62,21 @@ class GoogleTasksClient:
                     .list(maxResults=100, pageToken=page_token)
                     .execute()
                 )
-                matches.extend(
-                    item
-                    for item in response.get("items", [])
-                    if str(item.get("title", "")).casefold() == title.casefold()
-                )
+                items.extend(response.get("items", []))
                 page_token = response.get("nextPageToken")
                 if not page_token:
                     break
         except Exception as error:
             raise GoogleTasksError("Could not list Google Tasks lists.") from error
+        self._task_lists = items
+        return items
 
+    def resolve_task_list(self, title: str) -> tuple[str, str]:
+        matches = [
+            item
+            for item in self._all_task_lists()
+            if str(item.get("title", "")).casefold() == title.casefold()
+        ]
         if not matches:
             raise GoogleTasksError(
                 f"Google Tasks list '{title}' was not found; it will not be created automatically."

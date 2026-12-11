@@ -86,6 +86,21 @@ def test_task_list_and_tasks_are_fully_paginated():
     assert [call["pageToken"] for call in service.tasks_resource.calls] == [None, "p2"]
 
 
+def test_one_listing_resolves_every_task_list_a_client_needs():
+    service = _Service(
+        tasklists={
+            None: {
+                "items": [{"id": "school", "title": "School"}, {"id": "tests", "title": "Tests"}]
+            }
+        },
+        tasks={None: {"items": []}},
+    )
+    client = GoogleTasksClient(service=service)
+    assert client.resolve_task_list("School") == ("school", "School")
+    assert client.resolve_task_list("tests") == ("tests", "Tests")
+    assert len(service.tasklists_resource.calls) == 1
+
+
 def test_patch_preserves_completion_by_omitting_status():
     service = _Service(
         tasklists={None: {"items": []}},

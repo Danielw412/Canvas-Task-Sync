@@ -6,19 +6,21 @@ import os
 import threading
 from collections import Counter
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, date, datetime, time, timedelta
-from time import perf_counter, sleep
+from time import monotonic, perf_counter, sleep
 from typing import Any, Protocol
 from zoneinfo import ZoneInfo
 
 from dotenv import load_dotenv
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
 
 from canvas_task_sync.agenda_verification import (
     VERIFIER_VERSION,
     VERIFYING_PROVIDERS,
     AgendaVerification,
+    AgendaVerificationError,
     AgendaVerifier,
 )
 from canvas_task_sync.auth import load_google_credentials
@@ -44,6 +46,18 @@ from canvas_task_sync.scheduling import build_draft_tasks
 from canvas_task_sync.sources import create_course_source_adapter
 from canvas_task_sync.state import StateStore
 from canvas_task_sync.web_models import EventLevel, RunStage
+
+# How long a source capture stays "the source as reviewed" within the process that took it.
+# An auto-apply run revalidates moments after capturing, and crawling Canvas a second time
+# only repeats the read it just made. A preview approved later, or restored from the
+# control database, is always re-captured.
+SOURCE_FRESH_SECONDS = 180.0
+
+# The actions that write to Google Tasks. Anything else only records local state.
+_REMOTE_WRITE_KINDS = frozenset(
+    {SyncActionKind.CREATE, SyncActionKind.UPDATE, SyncActionKind.NOTES_CLEANUP}
+)
+_APPLIED_KINDS = _REMOTE_WRITE_KINDS | {SyncActionKind.UNCHANGED}
 
 
 class SyncCancelled(RuntimeError):
@@ -129,6 +143,20 @@ class PreparedPlan(BaseModel):
     # The agent's checked verdict on the Canvas agenda. Revalidation replays it without an
     # agent, and apply caches it so the unchanged agenda is not verified again.
     agenda_verification: AgendaVerification | None = None
+    # The Canvas agenda this capture came from, and the one discovery was asked to stay on
+    # (what this week's earlier syncs used). Revalidation repeats the same preference, and
+    # apply records the agenda so the week does not flip between a page and a deck.
+    source_page_id: str | None = None
+    preferred_page_id: str | None = None
+    # When this process captured the source (monotonic). Never serialized: a preview read
+    # back from the control database has no fresh capture and is fully revalidated.
+    _captured_at: float | None = PrivateAttr(default=None)
+
+    def source_is_fresh(self) -> bool:
+        return (
+            self._captured_at is not None
+            and monotonic() - self._captured_at <= SOURCE_FRESH_SECONDS
+        )
 
 
 class AppliedPlanResult(BaseModel):
@@ -261,6 +289,13 @@ def _scope_tasklist_snapshots(
     }
 
 
+def _canvas_week_source_key(course: CourseSettings, week_start: date) -> str | None:
+    """The source key a Canvas agenda capture for this week carries."""
+    if not course.canvas_course_id:
+        return None
+    return f"canvas:{course.canvas_course_id}:week:{week_start.isoformat()}"
+
+
 def _is_course_task(title: str, prefix: str) -> bool:
     header = f"[{prefix}]".casefold()
     folded = title.casefold()
@@ -320,7 +355,16 @@ class SyncService:
         # Gemini keeps its own factory; Claude and Codex come from the agent factory.
         self.backend_factory = backend_factory
         self.agent_backend_factory = agent_backend_factory or _create_agent_backend
+        # Writes (Google Tasks and local state) run one apply at a time. Revalidation, which
+        # is network reads, runs outside this lock so one course's Canvas check never queues
+        # behind another's; a per-course lock keeps two applies of the same course in order.
         self._apply_lock = threading.Lock()
+        self._course_locks: dict[str, threading.Lock] = {}
+        self._course_locks_guard = threading.Lock()
+
+    def _course_lock(self, course_id: str) -> threading.Lock:
+        with self._course_locks_guard:
+            return self._course_locks.setdefault(course_id, threading.Lock())
 
     def _extraction_backend(
         self,
@@ -394,6 +438,21 @@ class SyncService:
             except ValueError:
                 return None
 
+        def lookup_latest(source_key: str) -> AgendaVerification | None:
+            with StateStore(state_path, writable=False) as state:
+                payload = state.latest_agenda_verification(
+                    course_id=course_id,
+                    source_key=source_key,
+                    verifier_version=VERIFIER_VERSION,
+                    agent_key=agent.cache_key,
+                )
+            if payload is None:
+                return None
+            try:
+                return AgendaVerification.model_validate_json(payload)
+            except ValueError:
+                return None
+
         def emit(
             event_type: str, message: str, level: EventLevel, metadata: dict[str, Any]
         ) -> None:
@@ -410,6 +469,7 @@ class SyncService:
                 agent, sink, token, RunStage.CAPTURE_SOURCE
             ),
             lookup=lookup,
+            lookup_latest=lookup_latest,
             today=_today(course.timezone),
             emit=emit,
             cancelled=token.checker,
@@ -465,27 +525,31 @@ class SyncService:
         verifier = self._agenda_verifier(
             course_id=course_id,
             course=course,
-            agent=agent,
+            # The same agent and model as extraction, at the (lower) verification effort.
+            agent=settings.verification_agent_for(course),
             acquisition_strategy=acquisition_strategy,
             sink=sink,
             token=token,
         )
+        canvas_source_key = _canvas_week_source_key(course, target_week_start)
+        preferred_page_id: str | None = None
+        if canvas_source_key is not None:
+            with StateStore(settings.resolved_state_path, writable=False) as state:
+                preferred_page_id = state.week_agenda(course_id, canvas_source_key)
         source = self.source_factory(
             course,
             credentials,
             target_week_start=target_week_start,
             acquisition_strategy=acquisition_strategy,
             **({"agenda_resolver": verifier} if verifier is not None else {}),
+            **({"preferred_page_id": preferred_page_id} if preferred_page_id else {}),
         )
         tasks_client = self.tasks_client_factory(credentials)
-        tasklists, remote_tasks = _read_task_lists(tasks_client, course)
-        primary_snapshot = tasklists[course.task_list]
-        recent_course_tasks = _recent_course_tasks(
-            remote_tasks,
-            course,
-            today=_today(course.timezone),
-        )
-        existing_assignments = _assignment_context(recent_course_tasks)
+        # Google Tasks is read while Canvas is captured: neither read depends on the other,
+        # and together they are most of a cached run's wall time.
+        reader = ThreadPoolExecutor(max_workers=1, thread_name_prefix="canvas-tasks-read")
+        task_lists_read = reader.submit(_read_task_lists, tasks_client, course)
+        reader.shutdown(wait=False)
         # The Google Tasks context is deliberately not part of the key. It changes after
         # every write (including this sync's own), which re-sent unchanged pages to the
         # model and let due dates flip between runs. An unchanged page reuses its extraction.
@@ -510,11 +574,21 @@ class SyncService:
         stage_started = perf_counter()
         try:
             capture = source.capture(include_image=False)
-        except Exception:
+        except Exception as error:
             # An agent stops its verification turn when the run is cancelled; report the
             # cancellation rather than the interrupted turn.
             token.raise_if_cancelled()
+            self._remember_unverified_agenda(course_id, verifier, error)
             raise
+        captured_at = monotonic()
+        tasklists, remote_tasks = task_lists_read.result()
+        primary_snapshot = tasklists[course.task_list]
+        recent_course_tasks = _recent_course_tasks(
+            remote_tasks,
+            course,
+            today=_today(course.timezone),
+        )
+        existing_assignments = _assignment_context(recent_course_tasks)
         agenda_verification = verifier.record if verifier is not None else None
         agenda_override = capture.source_metadata.get("agenda_override")
         verified_agenda = capture.source_metadata.get("agenda_verification") or {}
@@ -761,7 +835,7 @@ class SyncService:
             metadata={"counts": counts, "plan_hash": plan_hash},
             duration_ms=int((perf_counter() - stage_started) * 1000),
         )
-        return PreparedPlan(
+        prepared = PreparedPlan(
             course_id=course_id,
             course=course,
             source_key=capture.source_key,
@@ -781,7 +855,45 @@ class SyncService:
             extraction_outcome=outcome,
             plan=plan,
             agenda_verification=agenda_verification,
+            source_page_id=(
+                capture.page_id if capture.source_key == canvas_source_key else None
+            ),
+            preferred_page_id=preferred_page_id,
         )
+        prepared._captured_at = captured_at
+        return prepared
+
+    def _remember_unverified_agenda(
+        self, course_id: str, verifier: AgendaVerifier | None, error: Exception
+    ) -> None:
+        """Keep a "no agenda verified" verdict that ends the run, so it is not re-asked daily.
+
+        With no fallback source the run fails here and never reaches apply, which is where
+        verifications are otherwise cached. The record is reused only while the course
+        inventory it judged is unchanged, and is never kept after Canvas read failures. It is
+        a cache entry, not sync identity, and it is only added to a state database that
+        already exists: a preview never creates one.
+        """
+        record = verifier.record if verifier is not None else None
+        state_path = self.settings.resolved_state_path
+        if (
+            not isinstance(error, AgendaVerificationError)
+            or record is None
+            or record.cached
+            or not record.cacheable
+            or not record.inventory
+            or not state_path.exists()
+        ):
+            return
+        with StateStore(state_path, writable=True) as state:
+            state.cache_agenda_verification(
+                course_id=course_id,
+                source_key=record.source_key,
+                fingerprint=record.fingerprint,
+                verifier_version=record.version,
+                agent_key=record.agent_key,
+                verification_json=record.model_dump_json(exclude={"cached"}),
+            )
 
     def validate_prepared_plan(
         self,
@@ -789,7 +901,34 @@ class SyncService:
         *,
         progress: ProgressSink | None = None,
     ) -> None:
-        sink = progress or NullProgressSink()
+        """Check in full that the source, configuration, and Google Tasks match the preview."""
+        credentials = self.credentials_loader(self.settings.root_dir, interactive=False)
+        self._revalidate(
+            prepared,
+            progress or NullProgressSink(),
+            credentials=credentials,
+            tasks_client=self.tasks_client_factory(credentials),
+            trust_fresh_capture=False,
+            remote_writes=True,
+        )
+
+    def _revalidate(
+        self,
+        prepared: PreparedPlan,
+        sink: ProgressSink,
+        *,
+        credentials: Any,
+        tasks_client: GoogleTasksClient,
+        trust_fresh_capture: bool,
+        remote_writes: bool,
+    ) -> list[RemoteTask]:
+        """Hold the preview against the present, and return the Google Tasks it was read from.
+
+        The configuration is always checked. With nothing to write to Google Tasks there is
+        nothing a changed source or task list could spoil, so neither is read again. A
+        capture this process took moments ago (``trust_fresh_capture``) is the source as it
+        stands; otherwise Canvas is captured again.
+        """
         stage_started = perf_counter()
         if prepared.version != 3 or not prepared.tasklists:
             raise ValueError(
@@ -801,27 +940,25 @@ class SyncService:
         current_config_hash = _stable_hash(current_course.model_dump(mode="json"))
         if current_config_hash != prepared.config_hash:
             raise ValueError("Course configuration changed after this preview.")
-        credentials = self.credentials_loader(self.settings.root_dir, interactive=False)
-        # The preview's agenda verification is replayed, never re-asked: the same Canvas
-        # discovery result must lead to the same agenda, or the preview is stale.
-        replay = (
-            {
-                "agenda_resolver": AgendaVerifier.replay(
-                    prepared.agenda_verification, course=current_course
-                )
-            }
-            if prepared.agenda_verification is not None
-            else {}
-        )
-        source = self.source_factory(
-            current_course,
-            credentials,
-            target_week_start=prepared.target_week_start,
-            acquisition_strategy=prepared.acquisition_strategy,
-            **replay,
-        )
-        current_capture = source.capture(include_image=False)
-        tasks_client = self.tasks_client_factory(credentials)
+        if not remote_writes:
+            sink.emit(
+                RunStage.REVALIDATE_PREVIEW,
+                "stage_completed",
+                "The configuration still matches the preview; there are no Google Tasks "
+                "changes to check the source and task lists for.",
+                metadata={
+                    "config_hash": current_config_hash,
+                    "source_check": "not_needed",
+                    "remote_check": "not_needed",
+                },
+                duration_ms=int((perf_counter() - stage_started) * 1000),
+            )
+            return []
+        source_check = "fresh_capture"
+        page_hash = prepared.page_hash
+        if not (trust_fresh_capture and prepared.source_is_fresh()):
+            source_check = "recaptured"
+            page_hash = self._recapture_page_hash(prepared, current_course, credentials)
         current_tasklists, current_remote_tasks = _read_task_lists(tasks_client, current_course)
         current_relevant_tasks = _relevant_remote_tasks(
             current_remote_tasks,
@@ -834,7 +971,7 @@ class SyncService:
             current_relevant_tasks,
         )
         current_remote_hash = _remote_hash(current_relevant_tasks)
-        if current_capture.page_hash != prepared.page_hash:
+        if page_hash != prepared.page_hash:
             raise ValueError("The source page changed after this preview.")
         if current_remote_hash != prepared.remote_hash:
             raise ValueError("Google Tasks changed after this preview.")
@@ -852,12 +989,42 @@ class SyncService:
             "The source, configuration, and Google Tasks still match the preview.",
             metadata={
                 "config_hash": current_config_hash,
-                "page_hash": current_capture.page_hash,
+                "page_hash": page_hash,
                 "remote_hash": current_remote_hash,
                 "task_lists": [snapshot.title for snapshot in current_tasklists.values()],
+                "source_check": source_check,
             },
             duration_ms=int((perf_counter() - stage_started) * 1000),
         )
+        return current_remote_tasks
+
+    def _recapture_page_hash(
+        self, prepared: PreparedPlan, current_course: CourseSettings, credentials: Any
+    ) -> str:
+        # The preview's agenda verification is replayed, never re-asked: the same Canvas
+        # discovery result must lead to the same agenda, or the preview is stale.
+        replay = (
+            {
+                "agenda_resolver": AgendaVerifier.replay(
+                    prepared.agenda_verification, course=current_course
+                )
+            }
+            if prepared.agenda_verification is not None
+            else {}
+        )
+        source = self.source_factory(
+            current_course,
+            credentials,
+            target_week_start=prepared.target_week_start,
+            acquisition_strategy=prepared.acquisition_strategy,
+            **replay,
+            **(
+                {"preferred_page_id": prepared.preferred_page_id}
+                if prepared.preferred_page_id
+                else {}
+            ),
+        )
+        return source.capture(include_image=False).page_hash
 
     def apply(
         self,
@@ -867,117 +1034,138 @@ class SyncService:
         safe_subset: bool = False,
     ) -> AppliedPlanResult:
         sink = progress or NullProgressSink()
-        with self._apply_lock:
-            self.validate_prepared_plan(prepared, progress=sink)
+        writable_plan = prepared.plan.model_copy(deep=True)
+        writable_plan.dry_run = False
+        if safe_subset:
+            writable_plan.actions = [
+                action for action in writable_plan.actions if action.kind in _APPLIED_KINDS
+            ]
+        remote_writes = any(
+            action.kind in _REMOTE_WRITE_KINDS for action in writable_plan.actions
+        )
+        with self._course_lock(prepared.course_id):
             load_dotenv(self.settings.root_dir / ".env")
             credentials = self.credentials_loader(self.settings.root_dir, interactive=False)
             tasks_client = self.tasks_client_factory(credentials)
-            writable_plan = prepared.plan.model_copy(deep=True)
-            writable_plan.dry_run = False
-            if safe_subset:
-                writable_plan.actions = [
-                    action
-                    for action in writable_plan.actions
-                    if action.kind in {
-                        SyncActionKind.CREATE,
-                        SyncActionKind.UPDATE,
-                        SyncActionKind.UNCHANGED,
-                        SyncActionKind.NOTES_CLEANUP,
-                    }
-                ]
-            completed_indexes: list[int] = []
-            applied_counts: Counter[str] = Counter()
-            state_path = self.settings.resolved_state_path
-            snapshots_by_title = {
-                snapshot.title: snapshot for snapshot in prepared.tasklists.values()
-            }
-            with StateStore(state_path, writable=True) as state:
-                for index, action in enumerate(writable_plan.actions):
-                    if action.kind not in {
-                        SyncActionKind.CREATE,
-                        SyncActionKind.UPDATE,
-                        SyncActionKind.UNCHANGED,
-                        SyncActionKind.NOTES_CLEANUP,
-                    }:
-                        continue
-                    if not action.task_list or action.task_list not in snapshots_by_title:
-                        raise RuntimeError(
-                            f"Action for '{action.title}' has no resolved destination list."
-                        )
-                    destination = snapshots_by_title[action.task_list]
-                    single = SyncPlan(
-                        course_id=writable_plan.course_id,
-                        task_list=writable_plan.task_list,
-                        task_lists=writable_plan.task_lists,
-                        dry_run=False,
-                        extraction_mode=writable_plan.extraction_mode,
-                        fallback_reasons=writable_plan.fallback_reasons,
-                        actions=[action],
-                    )
-                    stage_started = perf_counter()
-                    apply_sync_plan(
-                        single,
-                        tasklist_id=destination.id,
-                        tasks_client=tasks_client,
-                        state=state,
-                    )
-                    completed_indexes.append(index)
-                    applied_counts[action.kind.value] += 1
-                    sink.emit(
-                        RunStage.APPLY_CHANGES,
-                        "action_applied",
-                        f"{action.kind.value.title()} completed for '{action.title}'.",
-                        metadata=sanitize(
-                            {
-                                "action": action.kind.value,
-                                "title": action.title,
-                                "remote_task_id": action.remote_task_id,
-                                "action_index": index,
-                                "task_list": action.task_list,
-                                "due_date": (
-                                    action.due_date.isoformat() if action.due_date else None
-                                ),
-                                "due_uncertain": action.due_uncertain,
-                                "due_uncertain_reason": action.due_uncertain_reason,
-                                "due_verified": action.due_verified,
-                            }
-                        ),
-                        duration_ms=int((perf_counter() - stage_started) * 1000),
-                    )
-                if not prepared.extraction_was_cached:
-                    state.cache_extraction(
-                        course_id=prepared.course_id,
-                        source_key=prepared.source_key,
-                        page_hash=prepared.page_hash,
-                        extractor_version=EXTRACTOR_VERSION,
-                        model_name=(
-                            prepared.extraction_cache_key or self.settings.gemini_cache_key
-                        ),
-                        configured_mode=prepared.configured_mode,
-                        outcome=prepared.extraction_outcome,
-                    )
-                verification = prepared.agenda_verification
-                if verification is not None and not verification.cached and (
-                    verification.cacheable
-                ):
-                    state.cache_agenda_verification(
-                        course_id=prepared.course_id,
-                        source_key=verification.source_key,
-                        fingerprint=verification.fingerprint,
-                        verifier_version=verification.version,
-                        agent_key=verification.agent_key,
-                        verification_json=verification.model_dump_json(exclude={"cached"}),
-                    )
-            sink.emit(
-                RunStage.PERSIST_STATE,
-                "stage_completed",
-                "Persisted sync identity, extraction cache, and agenda verification state.",
-                metadata={"state_path": str(state_path), "applied_counts": dict(applied_counts)},
+            # Network reads, deliberately outside the write lock: only this course waits.
+            remote_tasks = self._revalidate(
+                prepared,
+                sink,
+                credentials=credentials,
+                tasks_client=tasks_client,
+                trust_fresh_capture=True,
+                remote_writes=remote_writes,
             )
-            return AppliedPlanResult(
-                applied_counts=dict(applied_counts),
-                completed_action_indexes=completed_indexes,
-            )
+            with self._apply_lock:
+                return self._write(prepared, writable_plan, tasks_client, remote_tasks, sink)
+
+    def _write(
+        self,
+        prepared: PreparedPlan,
+        writable_plan: SyncPlan,
+        tasks_client: GoogleTasksClient,
+        remote_tasks: list[RemoteTask],
+        sink: ProgressSink,
+    ) -> AppliedPlanResult:
+        completed_indexes: list[int] = []
+        applied_counts: Counter[str] = Counter()
+        state_path = self.settings.resolved_state_path
+        snapshots_by_title = {
+            snapshot.title: snapshot for snapshot in prepared.tasklists.values()
+        }
+        # What revalidation just read, per list: the existing notes an update preserves come
+        # from here instead of a fresh listing of the whole list for every action.
+        remote_by_list: dict[str, list[RemoteTask]] = {}
+        for task in remote_tasks:
+            if task.tasklist_id:
+                remote_by_list.setdefault(task.tasklist_id, []).append(task)
+        with StateStore(state_path, writable=True) as state:
+            for index, action in enumerate(writable_plan.actions):
+                if action.kind not in _APPLIED_KINDS:
+                    continue
+                if not action.task_list or action.task_list not in snapshots_by_title:
+                    raise RuntimeError(
+                        f"Action for '{action.title}' has no resolved destination list."
+                    )
+                destination = snapshots_by_title[action.task_list]
+                single = SyncPlan(
+                    course_id=writable_plan.course_id,
+                    task_list=writable_plan.task_list,
+                    task_lists=writable_plan.task_lists,
+                    dry_run=False,
+                    extraction_mode=writable_plan.extraction_mode,
+                    fallback_reasons=writable_plan.fallback_reasons,
+                    actions=[action],
+                )
+                stage_started = perf_counter()
+                apply_sync_plan(
+                    single,
+                    tasklist_id=destination.id,
+                    tasks_client=tasks_client,
+                    state=state,
+                    remote_tasks=remote_by_list.get(destination.id, []),
+                )
+                completed_indexes.append(index)
+                applied_counts[action.kind.value] += 1
+                sink.emit(
+                    RunStage.APPLY_CHANGES,
+                    "action_applied",
+                    f"{action.kind.value.title()} completed for '{action.title}'.",
+                    metadata=sanitize(
+                        {
+                            "action": action.kind.value,
+                            "title": action.title,
+                            "remote_task_id": action.remote_task_id,
+                            "action_index": index,
+                            "task_list": action.task_list,
+                            "due_date": (
+                                action.due_date.isoformat() if action.due_date else None
+                            ),
+                            "due_uncertain": action.due_uncertain,
+                            "due_uncertain_reason": action.due_uncertain_reason,
+                            "due_verified": action.due_verified,
+                        }
+                    ),
+                    duration_ms=int((perf_counter() - stage_started) * 1000),
+                )
+            if not prepared.extraction_was_cached:
+                state.cache_extraction(
+                    course_id=prepared.course_id,
+                    source_key=prepared.source_key,
+                    page_hash=prepared.page_hash,
+                    extractor_version=EXTRACTOR_VERSION,
+                    model_name=(
+                        prepared.extraction_cache_key or self.settings.gemini_cache_key
+                    ),
+                    configured_mode=prepared.configured_mode,
+                    outcome=prepared.extraction_outcome,
+                )
+            verification = prepared.agenda_verification
+            if verification is not None and not verification.cached and (
+                verification.cacheable
+            ):
+                state.cache_agenda_verification(
+                    course_id=prepared.course_id,
+                    source_key=verification.source_key,
+                    fingerprint=verification.fingerprint,
+                    verifier_version=verification.version,
+                    agent_key=verification.agent_key,
+                    verification_json=verification.model_dump_json(exclude={"cached"}),
+                )
+            if prepared.source_page_id:
+                state.remember_week_agenda(
+                    prepared.course_id, prepared.source_key, prepared.source_page_id
+                )
+        sink.emit(
+            RunStage.PERSIST_STATE,
+            "stage_completed",
+            "Persisted sync identity, extraction cache, and agenda verification state.",
+            metadata={"state_path": str(state_path), "applied_counts": dict(applied_counts)},
+        )
+        return AppliedPlanResult(
+            applied_counts=dict(applied_counts),
+            completed_action_indexes=completed_indexes,
+        )
 
 
 def prepared_plan_from_json(payload: str) -> PreparedPlan:
