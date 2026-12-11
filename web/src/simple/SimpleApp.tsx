@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import logoUrl from '../assets/logo.png'
+import { wakeExtensionCaptureQueue } from '../lib/extension'
 import type { CourseView, OperationLogEvent, OperationSummary, RunDetail, RunStatus, RunSummary } from '../types'
 
 interface RuntimeConfig {
@@ -8,8 +9,8 @@ interface RuntimeConfig {
 
 interface StartResponse {
   operation_id: string
-  run_id?: number
-  run_ids?: number[]
+  capture_request_id?: string | null
+  capture_request_ids?: string[]
 }
 
 let csrfToken: string | null = null
@@ -206,7 +207,7 @@ export function SimpleApp({
 
   useEffect(() => {
     if (!apiBase || !busy) return
-    const timer = window.setInterval(() => { void refreshRuns(apiBase) }, 1_000)
+    const timer = window.setInterval(() => { void refreshRuns(apiBase).catch(() => {}) }, 5_000)
     return () => window.clearInterval(timer)
   }, [apiBase, busy, refreshRuns])
 
@@ -250,6 +251,7 @@ export function SimpleApp({
     setBusy(true)
     try {
       const result = await postJson<StartResponse>(apiBase, path, { mode: 'auto_apply', ...body })
+      if (result.capture_request_id || result.capture_request_ids?.length) wakeExtensionCaptureQueue()
       await refreshRuns(apiBase)
       setLiveOperation(result.operation_id)
       setActiveOperation(result.operation_id)

@@ -19,6 +19,7 @@ const CONTENT_FILES = [
 const MAX_SCREENSHOTS = 30
 const SCREENSHOT_INTERVAL_MS = 650
 const LINKED_RESOURCE_PERMISSION = { origins: ['<all_urls>'] }
+const CAPTURE_QUEUE_ALARM = 'canvas-task-sync-capture-queue'
 let lastVisibleCaptureAt = 0
 let automaticQueuePromise = null
 
@@ -354,14 +355,20 @@ async function waitForTabReady(tabId, timeoutMs = 45_000) {
   await sleep(800)
 }
 
-async function processAutomaticQueue() {
+async function processAutomaticQueue(requested) {
   const config = await loadConfig()
   if (!config.pairingToken) return { processed: 0 }
+  if (!requested) {
+    const status = await testConnection(config)
+    const requests = status?.capture_requests
+    // Older servers can still be checked with a nonblocking claim.
+    if (Array.isArray(requests) && !requests.some((request) => request.state === 'queued')) {
+      return { processed: 0 }
+    }
+  }
   let processed = 0
   while (true) {
-    // Long-poll most of the interval between Chrome alarms so a Luna request wakes the existing
-    // extension queue promptly instead of waiting for the next 30-second alarm.
-    const request = await claimCaptureRequest(config, undefined, 25)
+    const request = await claimCaptureRequest(config)
     if (!request) return { processed }
     const [previousTab] = await chrome.tabs.query({ active: true, currentWindow: true })
     let temporaryTab = null
@@ -385,12 +392,12 @@ async function processAutomaticQueue() {
   }
 }
 
-function wakeAutomaticQueue() {
-  if (!automaticQueuePromise) {
-    automaticQueuePromise = processAutomaticQueue().finally(() => {
-      automaticQueuePromise = null
-    })
-  }
+async function wakeAutomaticQueue(requested = false) {
+  // A dashboard wake can arrive while an alarm's status snapshot is already in flight.
+  if (requested && automaticQueuePromise) await automaticQueuePromise.catch(() => {})
+  automaticQueuePromise ??= processAutomaticQueue(requested).finally(() => {
+    automaticQueuePromise = null
+  })
   return automaticQueuePromise
 }
 
@@ -407,15 +414,16 @@ function responseError(error) {
 chrome.runtime.onInstalled.addListener(async () => {
   const config = await loadConfig()
   await saveConfig(config)
-  await chrome.alarms.create('canvas-task-sync-capture-queue', { periodInMinutes: 0.5 })
+  await chrome.alarms.create(CAPTURE_QUEUE_ALARM, { periodInMinutes: 0.5 })
 })
 
-chrome.runtime.onStartup.addListener(() => {
-  void wakeAutomaticQueue()
+chrome.runtime.onStartup.addListener(async () => {
+  await chrome.alarms.create(CAPTURE_QUEUE_ALARM, { periodInMinutes: 0.5 })
+  await wakeAutomaticQueue().catch(() => {})
 })
 
 chrome.alarms.onAlarm.addListener((alarm) => {
-  if (alarm.name === 'canvas-task-sync-capture-queue') void wakeAutomaticQueue()
+  if (alarm.name === CAPTURE_QUEUE_ALARM) return wakeAutomaticQueue().catch(() => {})
 })
 
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
@@ -430,7 +438,7 @@ chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
       await chrome.runtime.openOptionsPage()
       return { ok: true }
     }
-    if (message.type === 'CTS_AUTO_WAKE') return { ok: true, value: await wakeAutomaticQueue() }
+    if (message.type === 'CTS_AUTO_WAKE') return { ok: true, value: await wakeAutomaticQueue(true) }
     throw new Error(`Unknown extension request: ${message.type}`)
   })().catch((error) => responseError(error)).then(sendResponse)
   return true

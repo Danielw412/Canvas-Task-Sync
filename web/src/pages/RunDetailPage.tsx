@@ -54,8 +54,9 @@ const previewStages: { key: RunStage; label: string }[] = [
   { key: 'build_review_plan', label: 'Build plan' },
 ]
 
-const terminal = new Set(['awaiting_approval', 'succeeded', 'review_needed', 'stale', 'cancelled', 'failed', 'failed_partial'])
 const eventNames = ['run_queued', 'apply_queued', 'stage_completed', 'action_applied', 'run_completed', 'run_failed', 'run_cancelled', 'preview_stale', 'health_check', 'cancellation_requested']
+const EVENT_REFRESH_INTERVAL = 500
+const RUN_REFRESH_INTERVAL = 5_000
 const writableKinds = new Set(['create', 'update', 'notes_cleanup'])
 const weekNames = { previous_week: 'last week', this_week: 'this week', next_week: 'next week' }
 
@@ -64,17 +65,39 @@ type EventFilter = 'events' | 'evidence' | 'state' | 'errors'
 
 function useRun(runId?: string) {
   const response = useSWR<RunDetail>(runId ? `/api/v1/runs/${runId}` : null, fetchJson, {
-    refreshInterval: (data) => data && !terminal.has(data.status) ? 1_000 : 0,
+    refreshInterval: (data) => data && isActiveRun(data.status) ? RUN_REFRESH_INTERVAL : 0,
   })
+  const active = response.data != null && isActiveRun(response.data.status)
   const revalidate = response.mutate
   useEffect(() => {
-    if (!runId) return
+    if (!runId || !active) return
     const source = new EventSource(`/api/v1/runs/${runId}/events`)
-    const update = () => { void revalidate() }
+    let timer: number | undefined
+    let closed = false
+    const close = () => {
+      if (closed) return
+      closed = true
+      window.clearTimeout(timer)
+      source.close()
+    }
+    const update = () => {
+      if (closed || timer !== undefined) return
+      timer = window.setTimeout(() => {
+        timer = undefined
+        void revalidate()
+      }, EVENT_REFRESH_INTERVAL)
+    }
+    const finish = () => {
+      if (closed) return
+      close()
+      void revalidate()
+    }
     eventNames.forEach((event) => source.addEventListener(event, update))
-    source.onerror = update
-    return () => source.close()
-  }, [runId, revalidate])
+    source.addEventListener('complete', finish)
+    // A legacy stream ends without a complete event. Close on error and let SWR cover interruptions.
+    source.onerror = finish
+    return close
+  }, [runId, active, revalidate])
   return response
 }
 
