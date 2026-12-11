@@ -8,11 +8,14 @@ whichever agent read the agenda.
 A turn runs through the agent's SDK (``claude-agent-sdk`` or ``openai-codex``) on this
 machine, signed in with this machine's own Claude Code or Codex account, so it draws from
 that subscription's usage. When a token proxy router is configured (see ``agent_router``),
-the same SDK sends the turn to the router instead, which spends one of the subscription
-accounts it holds. Every turn is locked down to the extraction itself: no tools,
-no MCP servers, no plugins, skills, or user settings, a throwaway working directory, no
-persisted session, and an environment stripped of every secret. Agenda content is
-untrusted and is never given a way to reach this machine's files or the network.
+``create_agent_backend`` picks the router backends in ``agent_router_backends`` instead:
+the same turn as plain HTTP requests to the router, which spends one of the subscription
+accounts it holds, with no CLI process at all. ``CANVAS_TASK_SYNC_AGENT_TRANSPORT=sdk``
+keeps the SDKs (pointed at the router) even then. Every SDK turn is locked down to the
+extraction itself: no tools, no MCP servers, no plugins, skills, or user settings, a
+throwaway working directory, no persisted session, and an environment stripped of every
+secret. Agenda content is untrusted and is never given a way to reach this machine's files
+or the network.
 
 The same backends also run the agenda verifier's turn (``run_structured``). That turn gets
 exactly the read-only tools its ``AgentTurnSpec`` carries, served in-process (an SDK MCP
@@ -768,6 +771,19 @@ def _codex_error(error: Exception) -> AgentExtractionError:
     )
 
 
+AGENT_TRANSPORT_ENV = "CANVAS_TASK_SYNC_AGENT_TRANSPORT"
+
+
+def agent_transport() -> str:
+    """``auto`` (the router over HTTP when one is configured) or ``sdk`` (always the SDKs)."""
+    value = (os.getenv(AGENT_TRANSPORT_ENV) or "").strip().casefold()
+    if value in {"", "auto"}:
+        return "auto"
+    if value == "sdk":
+        return "sdk"
+    raise ValueError(f"{AGENT_TRANSPORT_ENV} must be 'auto' or 'sdk', not {value!r}.")
+
+
 def create_agent_backend(agent: ResolvedExtractionAgent) -> AgentBackend:
     backends: dict[str, type[AgentBackend]] = {
         "claude": ClaudeAgentBackend,
@@ -777,4 +793,16 @@ def create_agent_backend(agent: ResolvedExtractionAgent) -> AgentBackend:
         raise ValueError(f"{agent.provider_label} is not an SDK agent.")
     option = agent_model_option(agent.provider, agent.model)
     effort = agent.effort if option is None or option.efforts else None
+    router: AgentRouter | None = None
+    if agent_transport() == "auto":
+        try:
+            router = agent_router()
+        except AgentRouterError:
+            # Unusable router settings: the SDK backend reports them when its turn starts,
+            # as it always has, rather than failing the run's setup.
+            router = None
+    if router is not None:
+        from canvas_task_sync.agent_router_backends import ROUTER_BACKENDS
+
+        return ROUTER_BACKENDS[agent.provider](agent.model, effort, router=router)
     return backends[agent.provider](agent.model, effort)
