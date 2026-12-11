@@ -12,7 +12,7 @@ The web app and Chrome extension are control/acquisition layers around that same
 
 ### Core Python: `src/canvas_task_sync/`
 
-- `sync_service.py` — main orchestration. Builds immutable `PreparedPlan`s, hashes config/source/remote state, revalidates before writes, then delegates apply. Start here for end-to-end sync flow; keep domain policy in the modules below instead of growing this file.
+- `sync_service.py` — main orchestration. Builds immutable `PreparedPlan`s, hashes config/source/remote state, revalidates before writes, then delegates apply. Start here for end-to-end sync flow; keep domain policy in the modules below instead of growing this file. Revalidation is network reads and runs outside the write lock (a per-course lock orders two applies of one course); only Google Tasks and state writes are serialized. Apply hands revalidation's task snapshot to `apply_sync_plan`, which never lists a task list itself.
 - `gemini.py` — the shared prompt/schema, Gemini's backend and model fallback, extraction modes, evidence reconciliation, and extraction quality checks. `GeminiExtractor` runs every agent's candidates through the same reconciliation. The model determines semantic meaning only; it does **not** own dates, IDs, or final sync decisions.
 - `agent_backends.py` — Claude (Agent SDK) and Codex (SDK) backends with the same `generate` call
   as Gemini's, so `GeminiExtractor` drives all three. Owns the locked-down turn (no tools, MCP,
@@ -29,7 +29,8 @@ The web app and Chrome extension are control/acquisition layers around that same
   quote, date, and source against Canvas, re-captures the named agenda, and reads its own dates
   (`week_conflict`, `week_support`); a status can only move toward caution
   (verified → suspected_mislabeled → unresolved). `AgendaVerifier` is the `CourseAgendaSource`
-  resolver: cache reuse, agent turn, replay of a preview's record, and stale detection. Non-verified
+  resolver: cache reuse, carrying a verification onto an edited agenda (`_carry_forward`), agent
+  turn, replay of a preview's record, and stale detection. Non-verified
   results raise `AgendaVerificationError` (a `CanvasSourceError`, so the fallback applies); agent
   failures raise `AgendaVerificationUnavailable` and fail the run.
 - `agent_status.py` — standard-library only, so the web process may import it: locates each SDK's
@@ -43,7 +44,8 @@ The web app and Chrome extension are control/acquisition layers around that same
 - `identity.py` — durable logical IDs and conservative matching across source edits/reordering. Never base primary identity on Gemini wording. Evidence is compared with dates stripped, and differing item numbers ("Unit 2" vs "Unit 3") never match.
 - `planner.py` — desired-vs-Google reconciliation and action selection. Owns create/update/unchanged/uncertain/source-missing/remote-missing behavior, and carry-over: each Canvas week is its own source, so an open task from an earlier week's agenda is adopted (not duplicated) when the item reappears.
 - `google_tasks.py` — Google Tasks transport only. Updates deliberately preserve completion/user-controlled fields.
-- `state.py` — durable sync identity mappings + extraction cache + agenda verification cache in
+- `state.py` — durable sync identity mappings + extraction cache + agenda verification cache +
+  the agenda each week's applied syncs used (`week_agendas`) in
   `.canvas-task-sync/state.sqlite3`.
 - `memory.py` — `release_memory()`: collect, then hand glibc's freed pages back. Called when the
   run queue drains and on the idle loop, because the backend is long-lived and a run's peak would
@@ -68,6 +70,8 @@ New formats should do acquisition only, register through `create_source_adapter`
 - `configuration.py` — validated YAML schema and course/source settings. `extraction_agent` is the
   one global agent/model/effort; `extraction_agent_for(course)` resolves it (Gemini with
   `model: null` keeps each course's chain, and its cache key is unchanged from before agents).
+  `verification_agent_for(course)` is the same agent at `verification_effort`, which unset
+  follows the extraction effort but never above medium.
 - `configuration_service.py` — safe web-driven config/credential writes; preserves YAML comments and creates `.bak` files.
 - `config/courses.yaml` — live user configuration. Do not hard-code behavior around its current courses and do not edit it unless the task actually changes user configuration.
 - `config/courses.yaml.bak` — automatic backup; ignore/edit only for explicit recovery work.
@@ -153,7 +157,7 @@ New formats should do acquisition only, register through `create_source_adapter`
 
 - Preserve dry-run safety. Preparing/previewing must not create writable sync state or mutate Google Tasks.
 - Never auto-delete a Google Task, recreate a mapped task that was deleted remotely, or claim an ambiguous unmanaged collision.
-- Apply only the reviewed/prepared state: config, source capture, and relevant remote tasks are re-hashed/revalidated before writes.
+- Apply only the reviewed/prepared state: config, source capture, and relevant remote tasks are re-hashed/revalidated before writes. Two narrow exceptions, both in `SyncService._revalidate`: a capture the same process took within `SOURCE_FRESH_SECONDS` (an auto-apply run, moments after it prepared) is not captured a second time, and a plan with no Google Tasks writes checks only the configuration. A preview restored from the control database (every manual approval) is always re-captured, and Google Tasks is always re-read before any write to it.
 - Deadlines and identity are deterministic application policy. If Gemini output conflicts with exact evidence, keep the item uncertain rather than guessing.
 - An unchanged source page reuses its cached extraction. Keep volatile Google Tasks context out of the extraction cache key; it changes after every write and made due dates flip between runs.
 - Preserve user completion state and user-authored notes. Google Tasks writes should touch only managed title/notes/due fields.
@@ -174,8 +178,18 @@ New formats should do acquisition only, register through `create_source_adapter`
   agent's verdict is a claim: deterministic checks decide, may only lower its confidence, and
   never reinterpret a conflicting date, and only evidence about the named agenda itself can
   support it. A preview carries its verification and revalidation replays it without an agent
-  turn; it is cached only on apply, keyed on discovery's result. A non-verified record is reused
-  only while the course inventory is unchanged, and never cached after Canvas read failures.
+  turn; it is cached on apply, keyed on discovery's result. A non-verified record is reused
+  only while the course inventory is unchanged, and never cached after Canvas read failures;
+  when it ends the run (no fallback, so no apply follows) it is cached at that point, and only
+  into a state database that already exists. A verified record is carried onto an edited
+  agenda without an agent turn only when discovery still picks the same document the agent
+  verified as discovery's own choice that week, the new content's own dates still support the
+  week, and nothing in them contradicts it.
+- A week stays on the agenda its first applied sync used: apply records the capture's
+  `page_id` (`week_agendas`), and later runs that week pass it to Canvas discovery as
+  `preferred_page_id` so a weekly page and a daily deck cannot trade places mid-week. The
+  preference only breaks the page-versus-deck tie; it never selects a document that does not
+  qualify for the week.
 - Keep `google.genai`, `googleapiclient`, `google_auth_oauthlib`, `google.auth`,
   `claude_agent_sdk`, and `openai_codex` out of module scope, and keep the pipeline out of the
   web process entirely. Both are enforced by
