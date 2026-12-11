@@ -4,7 +4,8 @@ import hashlib
 import json
 import re
 from collections import Counter
-from datetime import date
+from collections.abc import Iterable
+from datetime import date, timedelta
 
 from canvas_task_sync.gemini import normalized_text
 from canvas_task_sync.google_tasks import GoogleTasksClient, date_from_google_due
@@ -92,6 +93,8 @@ def _course_prefix(prefix: str, title: str) -> bool:
 
 
 SOURCE_WEEK_PATTERN = re.compile(r":week:(\d{4}-\d{2}-\d{2})$")
+# How far back an open, past-due specific item may be adopted when an agenda re-lists it.
+CARRYOVER_PAST_DUE_WINDOW = timedelta(weeks=4)
 
 
 def _source_week(source_key: str) -> date | None:
@@ -505,7 +508,11 @@ class SyncPlanner:
             expected_notes = (
                 state_record.details
                 if state_record and state_record.manually_managed
-                else compose_task_notes(remote.notes, desired)
+                else compose_task_notes(
+                    remote.notes,
+                    desired,
+                    previous_details=state_record.details if state_record else None,
+                )
             )
             changed: list[str] = []
             if remote.title != desired.title:
@@ -631,7 +638,9 @@ class SyncPlanner:
 
         Each agenda week is its own source, so an exam announced again next week, often
         with a new date, would otherwise become a second task. A still-open task from an
-        earlier agenda that is due this week or later is adopted and updated instead. A
+        earlier agenda that is due this week or later is adopted and updated instead. So is
+        a specific (reschedulable) item that is past due or undated, when its agenda is at
+        most four weeks older: the teacher listed it again, so it is still the same work. A
         newer agenda's task is never changed by an older one, and several open matches
         are left for a person rather than guessed.
 
@@ -669,7 +678,15 @@ class SyncPlanner:
                         newer.append(record)
                     continue
                 remote = remotes[(record.tasklist_id, str(record.google_task_id))]
-                if remote.status == "completed" or (week_start and due and due < week_start):
+                if remote.status == "completed":
+                    continue
+                if week_start and due and due < week_start and not (
+                    match.reschedulable
+                    and record_week is not None
+                    and week_start - record_week <= CARRYOVER_PAST_DUE_WINDOW
+                ):
+                    # A specific item an agenda lists again is still the same open task even
+                    # after its old date passed; a generic recurring one is a new occurrence.
                     continue
                 adoptable.append(record)
             if newer:
@@ -709,10 +726,21 @@ def apply_sync_plan(
     tasklist_id: str,
     tasks_client: GoogleTasksClient,
     state: StateStore,
+    remote_tasks: Iterable[RemoteTask] | None = None,
 ) -> None:
+    """Write the reviewed actions to one task list and record them in local state.
+
+    The list is never re-read here: the caller already revalidated it, and listing every task
+    for each action was the bulk of an apply's API calls. ``remote_tasks`` is that snapshot.
+    An update that must merge into notes missing from it fetches only its own task.
+    """
     if plan.dry_run:
         raise RuntimeError("A dry-run plan cannot be applied.")
-    remote_by_id = {task.id: task for task in tasks_client.list_tasks(tasklist_id)}
+    remote_by_id = {
+        task.id: task
+        for task in remote_tasks or ()
+        if task.tasklist_id in (None, tasklist_id)
+    }
     for action in plan.actions:
         desired = action.desired
         if action.kind == SyncActionKind.CREATE and desired is not None:
@@ -732,10 +760,17 @@ def apply_sync_plan(
         elif action.kind == SyncActionKind.UPDATE and desired is not None:
             if not action.remote_task_id:
                 raise RuntimeError(f"Update for {desired.title} has no remote task ID.")
-            existing = remote_by_id.get(action.remote_task_id)
+            existing_state = state.get_record(desired.logical_id)
             notes = action.replacement_notes
             if notes is None:
-                notes = compose_task_notes(existing.notes if existing else "", desired)
+                existing = remote_by_id.get(action.remote_task_id) or tasks_client.get_task(
+                    tasklist_id, action.remote_task_id
+                )
+                notes = compose_task_notes(
+                    existing.notes,
+                    desired,
+                    previous_details=existing_state.details if existing_state else None,
+                )
             remote = tasks_client.update_task(
                 tasklist_id,
                 action.remote_task_id,
@@ -743,7 +778,6 @@ def apply_sync_plan(
                 notes=notes,
                 due_date=desired.due_date,
             )
-            existing_state = state.get_record(desired.logical_id)
             state.upsert_record(
                 _state_record(
                     desired,

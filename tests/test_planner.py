@@ -22,7 +22,7 @@ from canvas_task_sync.models import (
     UncertainItem,
 )
 from canvas_task_sync.planner import SyncPlanner, apply_sync_plan
-from canvas_task_sync.scheduling import VAGUE_TIMING_REASON
+from canvas_task_sync.scheduling import UNCLEAR_BY_INSTRUCTION_REASON, VAGUE_TIMING_REASON
 from canvas_task_sync.state import StateStore
 
 SOURCE_KEY = "google_slides:fixture:page"
@@ -143,11 +143,11 @@ def test_later_supported_date_updates_same_task_and_removes_uncertainty_note():
         due_uncertain=True,
         due_uncertain_reason="No dated agenda row.",
     )
-    record = _record(original, "durable-id")
+    record = _record(original, "durable-id").model_copy(update={"details": original.details})
     remote = RemoteTask(
         id="remote-1",
         title=original.title,
-        notes="Keep this note.\n\nDue date uncertain",
+        notes="Keep this note.\n\nCompletar actividad de la clase\n\nDue date uncertain",
         due=None,
         tasklist_id="list-1",
         tasklist_title="School",
@@ -160,8 +160,9 @@ def test_later_supported_date_updates_same_task_and_removes_uncertainty_note():
     assert plan.actions[0].logical_id == "durable-id"
     assert plan.actions[0].due_date == date(2026, 8, 13)
     assert plan.actions[0].due_uncertain is False
-    assert plan.actions[0].replacement_notes == "Completar actividad de la clase"
-    assert "Due date uncertain" not in plan.actions[0].replacement_notes
+    assert plan.actions[0].replacement_notes == (
+        "Keep this note.\n\nCompletar actividad de la clase"
+    )
 
 
 def test_marker_recovery_without_sqlite_plans_note_cleanup_and_preserves_completion():
@@ -178,7 +179,10 @@ def test_marker_recovery_without_sqlite_plans_note_cleanup_and_preserves_complet
     plan = _plan([draft], remotes=[remote])
     assert [action.kind for action in plan.actions] == [SyncActionKind.UPDATE]
     assert plan.actions[0].remote_task_id == "remote-1"
-    assert plan.actions[0].replacement_notes == "Completar actividad de la clase"
+    # The legacy block is ours; the user's own note around it is kept.
+    assert plan.actions[0].replacement_notes == (
+        "My own note\n\nCompletar actividad de la clase"
+    )
 
 
 def test_deadline_edit_is_update_with_same_identity():
@@ -284,19 +288,20 @@ def test_new_assessment_routes_to_tests_but_existing_mapping_stays_in_school():
     assert existing_plan.actions[0].kind == SyncActionKind.UNCHANGED
 
 
-def test_description_update_replaces_notes_without_internal_text():
+def test_description_update_replaces_only_our_part_of_the_notes():
     original = _draft(assignment_url="https://canvas.example/courses/7/assignments/10")
-    record = _record(original, "durable-id")
+    record = _record(original, "durable-id").model_copy(update={"details": original.details})
     remote = RemoteTask(
         id="remote-1",
         title=original.title,
-        notes=compose_task_notes("My manual note.", original),
+        notes=f"My manual note.\n\n{original.details}",
         due="2026-08-12T00:00:00.000Z",
         tasklist_id="list-1",
         tasklist_title="School",
     )
     changed = original.model_copy(
         update={
+            "source_text": "Completar actividad revisada de la clase",
             "details": "Complete the revised activity.",
             "assignment_url": "https://canvas.example/courses/7/assignments/11",
         }
@@ -305,7 +310,34 @@ def test_description_update_replaces_notes_without_internal_text():
     plan = _plan([changed], records=[record], remotes=[remote])
 
     assert plan.actions[0].kind == SyncActionKind.UPDATE
-    assert plan.actions[0].replacement_notes == "Complete the revised activity."
+    assert plan.actions[0].logical_id == "durable-id"
+    assert plan.actions[0].replacement_notes == (
+        "My manual note.\n\nComplete the revised activity."
+    )
+
+
+@pytest.mark.parametrize(
+    "notes",
+    [
+        "My manual note.\n\nCompletar actividad de la clase",  # Text added around ours.
+        "I rewrote this completely.",  # Our description removed.
+    ],
+)
+def test_user_edited_notes_do_not_cause_an_update_every_run(notes):
+    original = _draft()
+    record = _record(original, "durable-id").model_copy(update={"details": original.details})
+    remote = RemoteTask(
+        id="remote-1",
+        title=original.title,
+        notes=notes,
+        due="2026-08-12T00:00:00.000Z",
+        tasklist_id="list-1",
+        tasklist_title="School",
+    )
+
+    plan = _plan([original], records=[record], remotes=[remote])
+
+    assert [action.kind for action in plan.actions] == [SyncActionKind.UNCHANGED]
 
 
 def test_manual_override_is_not_reverted_by_a_later_source_sync():
@@ -526,15 +558,17 @@ def test_rescheduled_item_from_last_weeks_agenda_updates_the_existing_task():
 
 
 @pytest.mark.parametrize(
-    ("old_due", "status"),
+    ("old_due", "status", "old_week"),
     [
-        (date(2026, 10, 5), "completed"),  # Finished work is never re-opened or moved.
-        (date(2026, 9, 18), "needsAction"),  # Due before this week: a new occurrence.
+        # Finished work is never re-opened or moved.
+        (date(2026, 10, 5), "completed", LAST_WEEK),
+        # Past due on an agenda more than four weeks older: a new occurrence.
+        (date(2026, 8, 20), "needsAction", "canvas:11126:week:2026-08-17"),
     ],
 )
-def test_finished_or_past_tasks_from_older_agendas_are_not_adopted(old_due, status):
-    old = _exam_draft(LAST_WEEK, old_due, "October 5 FRQ section")
-    record = _week_record(old, "exam-id", "exam-remote", LAST_WEEK)
+def test_finished_or_stale_tasks_from_older_agendas_are_not_adopted(old_due, status, old_week):
+    old = _exam_draft(old_week, old_due, "October 5 FRQ section")
+    record = _week_record(old, "exam-id", "exam-remote", old_week)
 
     plan = _week_plan(
         [_exam_draft(THIS_WEEK, date(2026, 10, 6))],
@@ -723,3 +757,209 @@ def test_extraction_uncertainty_is_informational_not_a_conflict():
 
     assert [action.kind for action in plan.actions] == [SyncActionKind.UNCERTAIN]
     assert plan.actions[0].conflict is False
+
+
+DEC_WEEK = "canvas:11126:week:2026-12-07"
+
+
+def _week_draft(source_key, due, title, source_text):
+    return _draft(due=due, title=title).model_copy(
+        update={"source_key": source_key, "source_text": source_text}
+    )
+
+
+def test_specific_item_relisted_after_its_date_passed_updates_the_open_task():
+    # "Unit 6 Lewis structures packet" was listed four weeks running and became four tasks.
+    text = "Unit 6 Lewis structures packet"
+    title = "[CHEM] Unit 6 Lewis structures packet"
+    weeks = ("2026-11-16", "2026-11-23", "2026-11-30")
+    olds = [
+        _week_draft(f"canvas:11126:week:{week}", date.fromisoformat(week), title, text)
+        for week in weeks
+    ]
+    records = [
+        _week_record(old, f"id-{index}", f"remote-{index}", old.source_key)
+        for index, old in enumerate(olds)
+    ]
+    remotes = [_remote(f"remote-{index}", old) for index, old in enumerate(olds)]
+
+    plan = _week_plan(
+        [_week_draft(DEC_WEEK, date(2026, 12, 8), title, text)],
+        carryover=records,
+        remotes=remotes,
+        source_key=DEC_WEEK,
+        week=date(2026, 12, 7),
+    )
+
+    # The latest agenda's open copy is adopted and moved, not duplicated.
+    assert [action.kind for action in plan.actions] == [SyncActionKind.UPDATE]
+    assert plan.actions[0].logical_id == "id-2"
+    assert plan.actions[0].due_date == date(2026, 12, 8)
+
+
+def test_numbered_assignment_relisted_with_a_later_date_is_adopted():
+    title = "[CHEM] Unit 6 Assignment 2"
+    old = _week_draft(
+        "canvas:11126:week:2026-11-23", date(2026, 11, 25), title, "Unit 6 Assignment 2"
+    )
+    record = _week_record(old, "assignment-id", "assignment-remote", old.source_key)
+
+    plan = _week_plan(
+        [_week_draft(DEC_WEEK, date(2026, 12, 7), title, "Unit 6 Assignment 2 due Monday")],
+        carryover=[record],
+        remotes=[_remote("assignment-remote", old)],
+        source_key=DEC_WEEK,
+        week=date(2026, 12, 7),
+    )
+
+    assert [action.kind for action in plan.actions] == [SyncActionKind.UPDATE]
+    assert plan.actions[0].logical_id == "assignment-id"
+
+
+def test_undated_relisting_adopts_the_past_due_specific_task():
+    title = "[CHEM] Unit 6 Lewis structures packet"
+    text = "Unit 6 Lewis structures packet"
+    old = _week_draft("canvas:11126:week:2026-11-30", date(2026, 12, 1), title, text)
+    record = _week_record(old, "packet-id", "packet-remote", old.source_key)
+    undated = _week_draft(DEC_WEEK, None, title, text).model_copy(
+        update={"due_uncertain": True, "due_uncertain_reason": UNCLEAR_BY_INSTRUCTION_REASON}
+    )
+
+    plan = _week_plan(
+        [undated],
+        carryover=[record],
+        remotes=[_remote("packet-remote", old)],
+        source_key=DEC_WEEK,
+        week=date(2026, 12, 7),
+    )
+
+    # The course leaves the date unclear, so the old, fake date is withdrawn.
+    assert [action.kind for action in plan.actions] == [SyncActionKind.UPDATE]
+    assert plan.actions[0].logical_id == "packet-id"
+    assert plan.actions[0].due_date is None
+    assert plan.actions[0].due_uncertain is True
+
+
+def test_generic_item_past_due_from_last_week_is_still_a_new_task():
+    old = _week_draft(
+        "canvas:11126:week:2026-11-30", date(2026, 12, 1), "[SPANISH] VHL practice", "VHL"
+    )
+    record = _week_record(old, "vhl-id", "vhl-remote", old.source_key)
+
+    plan = _week_plan(
+        [_week_draft(DEC_WEEK, date(2026, 12, 8), "[SPANISH] VHL practice", "VHL")],
+        carryover=[record],
+        remotes=[_remote("vhl-remote", old)],
+        source_key=DEC_WEEK,
+        week=date(2026, 12, 7),
+    )
+
+    assert [action.kind for action in plan.actions] == [SyncActionKind.CREATE]
+
+
+def test_assessment_moved_within_one_agenda_updates_instead_of_conflicting():
+    title = "[PSYCH] Personality Quiz"
+    friday = _draft(due=date(2026, 12, 4), title=title, task_type=TaskType.QUIZ).model_copy(
+        update={"source_text": "PERSONALITY QUIZ", "source_anchor": "canvas:psych:4"}
+    )
+    record = _record(friday, "quiz-id").model_copy(update={"task_type": TaskType.QUIZ})
+    remote = _remote("remote-1", friday)
+    tuesday = _draft(due=date(2026, 12, 8), title=title, task_type=TaskType.QUIZ).model_copy(
+        update={"source_text": "We will quiz on Tuesday", "source_anchor": "canvas:psych:9"}
+    )
+
+    plan = _plan([tuesday], records=[record], remotes=[remote])
+
+    assert [action.kind for action in plan.actions] == [SyncActionKind.UPDATE]
+    assert plan.actions[0].logical_id == "quiz-id"
+    assert plan.actions[0].due_date == date(2026, 12, 8)
+    assert not any(action.conflict for action in plan.actions)
+
+
+class _StrictTasks:
+    """A Google Tasks fake that fails on a list read and records every call."""
+
+    def __init__(self, tasks):
+        self.tasks = {task.id: task for task in tasks}
+        self.calls = []
+
+    def list_tasks(self, _tasklist_id):
+        raise AssertionError("apply_sync_plan must not list the task list")
+
+    def get_task(self, _tasklist_id, task_id):
+        self.calls.append(("get", task_id))
+        return self.tasks[task_id]
+
+    def update_task(self, _tasklist_id, task_id, **payload):
+        self.calls.append(("update", task_id, payload["notes"]))
+        task = self.tasks[task_id].model_copy(update={"notes": payload["notes"]})
+        self.tasks[task_id] = task
+        return task
+
+    def verify_due(self, _tasklist_id, task_id, _due_date):
+        return self.tasks[task_id]
+
+
+def _apply_update(tmp_path, *, remote_tasks, stored_details="Pages 10-12"):
+    original = _draft().model_copy(update={"details": stored_details})
+    remote = RemoteTask(
+        id="remote-1",
+        title=original.title,
+        notes=f"Ask about question 4.\n\n{stored_details}",
+        due="2026-08-12T00:00:00.000Z",
+        tasklist_id="list-1",
+    )
+    changed = original.model_copy(
+        update={"source_text": "Completar la actividad revisada", "details": "Pages 10-14"}
+    )
+    record = _record(original, "durable-id").model_copy(update={"details": stored_details})
+    plan = _plan([changed], records=[record], remotes=[remote])
+    assert [action.kind for action in plan.actions] == [SyncActionKind.UPDATE]
+    plan = plan.model_copy(deep=True)
+    plan.dry_run = False
+    # A plan built before this contract carried no notes; the apply must merge them itself.
+    plan.actions[0].replacement_notes = None
+    tasks = _StrictTasks([remote])
+    with StateStore(tmp_path / "state.sqlite3", writable=True) as state:
+        state.upsert_record(record)
+        apply_sync_plan(
+            plan,
+            tasklist_id="list-1",
+            tasks_client=tasks,
+            state=state,
+            remote_tasks=[remote] if remote_tasks else None,
+        )
+        stored = state.get_record("durable-id")
+    return tasks, stored
+
+
+def test_apply_never_lists_tasks_and_fetches_only_a_missing_update_target(tmp_path):
+    tasks, stored = _apply_update(tmp_path, remote_tasks=False)
+
+    assert tasks.calls[0] == ("get", "remote-1")
+    # The user's own text stays; only the description we last wrote is replaced.
+    assert tasks.calls[1] == ("update", "remote-1", "Ask about question 4.\n\nPages 10-14")
+    assert stored.details == "Pages 10-14"
+
+
+def test_apply_uses_the_supplied_snapshot_without_any_read(tmp_path):
+    tasks, _ = _apply_update(tmp_path, remote_tasks=True)
+
+    assert [call[0] for call in tasks.calls] == ["update"]
+    assert tasks.calls[0][2] == "Ask about question 4.\n\nPages 10-14"
+
+
+def test_unchanged_actions_make_no_google_calls(tmp_path):
+    draft = _draft()
+    remote = _remote("remote-1", draft)
+    plan = _plan([draft], records=[_record(draft, "durable-id")], remotes=[remote])
+    plan = plan.model_copy(deep=True)
+    plan.dry_run = False
+    assert [action.kind for action in plan.actions] == [SyncActionKind.UNCHANGED]
+    tasks = _StrictTasks([remote])
+
+    with StateStore(tmp_path / "state.sqlite3", writable=True) as state:
+        apply_sync_plan(plan, tasklist_id="list-1", tasks_client=tasks, state=state)
+        assert state.get_record("durable-id") is not None
+
+    assert tasks.calls == []

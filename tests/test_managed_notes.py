@@ -81,7 +81,7 @@ def test_due_date_uncertain_note_is_exact_and_preserves_user_notes():
 
 def test_generated_description_contains_only_current_details():
     original = _draft(assignment_url="https://canvas.example/courses/7/assignments/10")
-    notes = compose_task_notes("Ask about question 4.", original)
+    notes = compose_task_notes("", original)
     assert notes == "Pages 10-12"
 
     changed = original.model_copy(
@@ -90,19 +90,62 @@ def test_generated_description_contains_only_current_details():
             "assignment_url": "https://canvas.example/courses/7/assignments/11",
         }
     )
-    refreshed = compose_task_notes(notes, changed)
+    refreshed = compose_task_notes(notes, changed, previous_details="Pages 10-12")
     assert refreshed == "Complete only the odd-numbered problems."
 
 
-def test_generated_description_replaces_legacy_notes_and_keeps_due_warning():
+def test_legacy_block_is_replaced_in_place_and_user_text_kept():
     draft = _draft(assignment_url="https://canvas.example/courses/7/assignments/10")
     draft.due_uncertain = True
     legacy = merge_notes("Keep exactly.", build_managed_block(draft, "logical-id"))
 
     notes = compose_task_notes(legacy, draft)
 
-    assert notes == "Pages 10-12\n\nDue date uncertain"
+    assert notes == "Keep exactly.\n\nPages 10-12\n\nDue date uncertain"
     assert compose_task_notes(notes, draft) == notes
+    assert compose_task_notes(notes, draft, previous_details="Pages 10-12") == notes
+
+
+def test_user_text_around_our_details_is_kept_and_only_our_part_replaced():
+    changed = _draft().model_copy(update={"details": "Pages 10-14"})
+    existing = "Ask about question 4.\n\nPages 10-12\n\nBring a calculator."
+
+    notes = compose_task_notes(existing, changed, previous_details="Pages 10-12")
+
+    assert notes == "Ask about question 4.\n\nPages 10-14\n\nBring a calculator."
+    # Unchanged details leave such notes exactly as they are, so no update is planned.
+    assert compose_task_notes(existing, _draft(), previous_details="Pages 10-12") == existing
+
+
+def test_notes_the_user_rewrote_are_left_untouched():
+    changed = _draft().model_copy(update={"details": "Pages 10-14"})
+    rewritten = "My own plan: do half tonight, half tomorrow."
+
+    assert compose_task_notes(rewritten, changed, previous_details="Pages 10-12") == rewritten
+    assert compose_task_notes(rewritten, changed) == rewritten
+    # Only the reserved uncertainty line, which is ours, still follows the due date.
+    uncertain = changed.model_copy(update={"due_uncertain": True})
+    marked = compose_task_notes(rewritten, uncertain, previous_details="Pages 10-12")
+    assert marked == f"{rewritten}\n\nDue date uncertain"
+    assert compose_task_notes(marked, changed, previous_details="Pages 10-12") == rewritten
+
+
+def test_notes_equal_to_what_we_last_wrote_are_rewritten():
+    changed = _draft().model_copy(update={"details": "Pages 10-14", "due_uncertain": True})
+
+    notes = compose_task_notes("Pages 10-12", changed, previous_details="Pages 10-12")
+
+    assert notes == "Pages 10-14\n\nDue date uncertain"
+    assert compose_task_notes("", changed, previous_details="Pages 10-12") == notes
+
+
+def test_removed_details_drop_only_our_part():
+    emptied = _draft().model_copy(update={"details": ""})
+    existing = "Ask about question 4.\n\nPages 10-12"
+
+    assert compose_task_notes(existing, emptied, previous_details="Pages 10-12") == (
+        "Ask about question 4."
+    )
 
 
 def test_existing_generated_wrapper_is_replaced_by_plain_description():
